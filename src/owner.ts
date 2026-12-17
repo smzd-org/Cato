@@ -74,6 +74,19 @@ export function isFactOwnerTable(name: string): boolean {
   return FACT_OWNER_TABLE_SET.has(name);
 }
 
+/**
+ * Per object storage and fact, the follower lists of the deliveries built over it, read when asked: who follows a fact
+ * in an object is said by its code, not its rows, since a follower that has not reviewed a key holds no row of it.
+ */
+const deliveredFollowers = new WeakMap<SqlStorage, Map<string, (() => readonly string[])[]>>();
+
+/** A delivery names, for `FactOwner.forget`, who follows `fact` in the object whose storage is `sql`. */
+export function nameFollowers(sql: SqlStorage, fact: Fact<string, unknown>, followers: () => readonly string[]): void {
+  const byFact = deliveredFollowers.get(sql) ?? new Map<string, (() => readonly string[])[]>();
+  deliveredFollowers.set(sql, byFact);
+  byFact.set(fact.name, [...byFact.get(fact.name) ?? [], followers]);
+}
+
 /** What one delivery came to: nothing owed, the follower's answer, or a failure to reach it and why. */
 export type Delivered = ApplyAnswer | { kind: 'current' } | { kind: 'unreachable'; reason: string };
 
@@ -206,12 +219,15 @@ export class FactOwner {
   }
 
   /**
-   * Drops a key's version and cursors once none of `followers` is owed it, read in the same synchronous turn as the
-   * delete; false, writing nothing, while one is. Only for a key that names one-time work (an ended sign-in), whose
+   * Drops a key's version and cursors once no follower of the fact is owed it, read in the same synchronous turn as the
+   * delete; false, writing nothing, while one is. Every `FactDelivery` and `EffectDelivery` of the fact built over this
+   * storage names its own followers, one that has not reviewed the key yet among them; list in `followers` only those
+   * this object delivers to by hand with `deliver`. Only for a key that names one-time work (an ended sign-in), whose
    * followers take a repeat as the same work: a key made again after it is forgotten is numbered from the start.
    */
-  forget(fact: Fact<string, unknown>, key: string, followers: readonly string[]): boolean {
-    if (followers.some((follower) => this.owes(fact, key, follower))) return false;
+  forget(fact: Fact<string, unknown>, key: string, followers: readonly string[] = []): boolean {
+    const named = deliveredFollowers.get(this.sql)?.get(fact.name) ?? [];
+    if ([...followers, ...named.flatMap((names) => names())].some((follower) => this.owes(fact, key, follower))) return false;
     this.sql.exec('DELETE FROM fact_cursor WHERE fact = ? AND key = ?', fact.name, key);
     this.sql.exec('DELETE FROM fact_version WHERE fact = ? AND key = ?', fact.name, key);
     return true;

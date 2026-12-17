@@ -4,6 +4,40 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- **See what a delivery still owes.** `owed()` on `FactDelivery` and `EffectDelivery` lists each owed lane as an
+  `OwedLane`: the key, the follower, the version owed, the version it last answered for, and when it is next tried. A
+  changed key that no run has reviewed yet is listed as owed and due at once, unless its lane is in backoff. The read
+  writes nothing and lists at most 100 lanes per follower. The log line of a failed try now says what failed, how long
+  the lane has been failing and when it is next tried; after an eviction it says the start is not known, until an ask
+  starts the lane's new life. The README's "When a copy is stale" shows both, and how to resend a lane.
+- **Send one key now, for someone waiting on it.** `FactDelivery.deliverKey(key)` tries that key's owed lanes at once,
+  whatever their retry, one try each, and shares a send in flight. An outage dates the next retry like every other
+  send. It tries no other key. Use it where a person waits on their own key, such as a sign-in.
+
+### Fixed
+
+- **One effect's `forget` no longer drops another's owed work.** Two effects followed the same fact, each calling
+  `forget(key)` in `answered`. When the first one answered, its forget deleted the key's version and every cursor, and
+  the second effect never ran that key. `FactOwner.forget` now drops a key only when no follower of the fact in the
+  object is owed it. That covers every follower named by a delivery built over the same storage, including one that has
+  not reviewed the key yet. Until then it returns `false` and writes nothing, and the last effect to answer drops the
+  key. Build an object's deliveries with the object, so that every follower is known before a forget runs.
+- **Writes to other keys no longer bypass backoff.** When delivery of one key failed, every `deliver()` after a write
+  to any other key tried the failing lane again, long before its retry, against a receiver that was down. `deliver()`
+  is now `deliverDue(Date.now())`. It sends what is due, including what the write made due, and shares every send in
+  flight. A lane in backoff waits for its retry, even when its own key changes again. An `ask` still makes its lane due
+  at once. The alarm's `deliverDue` now also shares every send in flight, not only those due by `now`. Code that
+  called `deliver()` to push one key a person waits on, inside its backoff, calls `deliverKey(key)` instead.
+
+### Changed
+
+- **`owner.forget(fact, key, followers?)`**: `followers` is optional. Every `FactDelivery` and `EffectDelivery` names
+  its own followers; list only those you deliver to by hand with `owner.deliver`. Calls that pass it keep working.
+
 ## [0.2.0] - 2026-12-17
 
 ### Changed

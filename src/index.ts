@@ -1,5 +1,5 @@
 export { FRESH_KEY_GEN, ZERO_VERSION, answerDelivery, newer, type ApplyAnswer, type Cursor, type Restored, type Version } from './core';
-export { DELIVERY_RUN_LANES, FactDelivery, deliveryRetryAt, type DeliveredLane, type DeliveredTo, type DeliveryFollower, type DeliveryHolder } from './delivery';
+export { DELIVERY_RUN_LANES, FactDelivery, deliveryRetryAt, type DeliveredLane, type DeliveredTo, type DeliveryFollower, type DeliveryHolder, type OwedLane } from './delivery';
 export { EffectDelivery, defineEffect, effectKey, type Effect, type EffectAnswer, type EffectHolder } from './effect';
 export { decodeEnvelope, defineFact, type Envelope, type Fact } from './fact';
 export { defineFollow, type Follow, type Followed, type Projection } from './follow';

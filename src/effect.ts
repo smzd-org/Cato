@@ -1,5 +1,5 @@
 import type { ApplyAnswer, Version } from './core';
-import { FactDelivery, type DeliveredTo, type DeliveryHolder, type ScheduleAlarm } from './delivery';
+import { FactDelivery, type DeliveredTo, type DeliveryHolder, type OwedLane, type ScheduleAlarm } from './delivery';
 import type { Envelope, Fact } from './fact';
 import { FactOwner } from './owner';
 
@@ -47,7 +47,10 @@ export type EffectHolder<Value> = {
   sql: SqlStorage;
   read: (key: string) => Value;
   scheduleAlarm: ScheduleAlarm;
-  /** Called once a run leaves `key` answered and owed nothing, before the alarm is booked again (where `forget` goes). */
+  /**
+   * Called once a run leaves `key` answered by this effect, before the alarm is booked again: where `forget` goes, in
+   * each effect of the fact, since it drops the key only once every follower has answered.
+   */
   answered?: (key: string) => void;
 };
 
@@ -57,14 +60,12 @@ export type EffectHolder<Value> = {
  * a send in flight per key, so an outage on one key holds up no other.
  */
 export class EffectDelivery<Name extends string, Value> {
-  private readonly follower: string;
   private readonly owner: FactOwner;
   private readonly delivery: FactDelivery<Name, Value>;
 
   constructor(private readonly effect: Effect<Name, Value>, holder: EffectHolder<Value>) {
-    this.follower = `effect:${effect.name}`;
     this.owner = new FactOwner(holder.sql);
-    const follower = { name: this.follower, send: (envelope: Envelope<Name, Value>) => this.tryOnce(envelope) };
+    const follower = { name: `effect:${effect.name}`, send: (envelope: Envelope<Name, Value>) => this.tryOnce(envelope) };
     const delivering: DeliveryHolder<Name, Value> = { sql: holder.sql, read: holder.read, scheduleAlarm: holder.scheduleAlarm, followers: () => [follower] };
     const { answered } = holder;
     if (answered !== undefined) delivering.answered = (key) => answered(key);
@@ -77,11 +78,12 @@ export class EffectDelivery<Name extends string, Value> {
   }
 
   /**
-   * Drops an answered key's rows, the work it named done; false, writing nothing, while it is owed. A forgotten key is
-   * never recorded again: it would be numbered from the start, and its receiver would take it as work already done.
+   * Drops an answered key's rows, the work it named done; false, writing nothing, while this effect or another follower
+   * of the fact in the object is owed it (`FactOwner.forget`), so the last of them to answer drops it. A forgotten key
+   * is never recorded again: it would be numbered from the start, and its receiver would take it as work already done.
    */
   forget(key: string): boolean {
-    return this.owner.forget(this.effect.fact, key, [this.follower]);
+    return this.owner.forget(this.effect.fact, key);
   }
 
   /** When the alarm runs the effect: an outage's retry, or now for what is owed. */
@@ -93,15 +95,21 @@ export class EffectDelivery<Name extends string, Value> {
     return this.delivery.isDue(now);
   }
 
-  /**
-   * Runs what is owed now, each key again for a version numbered during its send; a call during a key's send shares
-   * it. Books the alarm before the tries leave and after they end; a call that tries nothing books nothing.
-   */
+  /** Every key the effect still owes a run, with the version owed and the next try (`FactDelivery.owed`). */
+  owed(): OwedLane[] {
+    return this.delivery.owed();
+  }
+
+  /** `deliverDue` now: the run a write makes, trying what it made due. */
   deliver(): Promise<DeliveredTo> {
     return this.delivery.deliver();
   }
 
-  /** As `deliver`, for the keys whose retry has come (the alarm's run). */
+  /**
+   * Runs each key due by `now`, again for a version numbered during its try; a key in backoff waits for its retry.
+   * Shares every try in flight. Books the alarm before the tries leave and after they end; a call that tries nothing
+   * books nothing.
+   */
   deliverDue(now: number): Promise<DeliveredTo> {
     return this.delivery.deliverDue(now);
   }

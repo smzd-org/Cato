@@ -1,6 +1,6 @@
-import { FIRST_CURSOR, owes, type ApplyAnswer } from './core';
+import { FIRST_CURSOR, owes, type ApplyAnswer, type Cursor, type Version } from './core';
 import type { Envelope, Fact } from './fact';
-import { FactOwner, cursorOf, hasDeliveryIndex, type Delivered } from './owner';
+import { FactOwner, cursorOf, hasDeliveryIndex, nameFollowers, type Delivered } from './owner';
 
 const RETRY_MIN = 2_000;
 const RETRY_CAP = 5 * 60_000;
@@ -51,7 +51,23 @@ export type DeliveredLane = { key: string; follower: string; delivered: Delivere
 /** Each lane's answer to one delivery run. */
 export type DeliveredTo = readonly DeliveredLane[];
 
-type Lane<Name extends string, Value> = { id: string; key: string; follower: DeliveryFollower<Name, Value> };
+/**
+ * A lane's backoff: when the first try this object made since the lane's last answer left, whether that is the
+ * outage's start, and its retry.
+ */
+type Backoff = { at: number; known: boolean; retryAt: number };
+
+/** A lane a run takes, with the due it read. */
+type Lane<Name extends string, Value> = { id: string; key: string; follower: DeliveryFollower<Name, Value>; due: number };
+
+/**
+ * A lane the delivery still owes: the version owed, the one the follower last answered for in its life, and when the
+ * lane is next tried, 0 for at once (changed or asked for, and not tried since).
+ */
+export type OwedLane = { key: string; follower: string; owed: Version; answered: Version | null; nextAt: number };
+
+/** The most lanes `owed` lists per follower, so the read's cost is bounded whatever the backlog. */
+const OWED_LISTED = 100;
 
 /** A key changed since the follower's last review, with the follower's cursor of it (null life: no row). */
 type Unreviewed = { key: string; gen: number; seq: number; stamp: number; life: number | null; answered_gen: number | null; answered_seq: number | null; due: number | null };
@@ -61,6 +77,11 @@ const UNREVIEWED = `SELECT v.key, v.gen, v.seq, v.stamp, c.life, c.gen AS answer
   FROM fact_version v LEFT JOIN fact_cursor c ON c.fact = v.fact AND c.key = v.key AND c.follower = ?
   WHERE v.fact = ? AND v.stamp > coalesce((SELECT max(stamp) FROM fact_cursor WHERE fact = ? AND follower = ?), 0)
   ORDER BY v.stamp LIMIT ?`;
+
+/** The follower's dated lanes, earliest first, with the version each key is at, in `Unreviewed`'s columns. */
+const DATED = `SELECT c.key, v.gen, v.seq, v.stamp, c.life, c.gen AS answered_gen, c.seq AS answered_seq, c.due
+  FROM fact_cursor c JOIN fact_version v ON v.fact = c.fact AND v.key = c.key
+  WHERE c.fact = ? AND c.follower = ? AND c.due IS NOT NULL ORDER BY c.due LIMIT ?`;
 
 /**
  * Delivers the keys of a fact to each of their followers, a lane per (key, follower), over the owner tables' owed-lane
@@ -74,14 +95,14 @@ const UNREVIEWED = `SELECT v.key, v.gen, v.seq, v.stamp, c.life, c.gen AS answer
 export class FactDelivery<Name extends string, Value> {
   private readonly owner: FactOwner;
   private readonly delivers: (key: string) => boolean;
-  /** Per lane, when its first send since its last answer left: the backoff's start. */
-  private readonly since = new Map<string, number>();
-  private readonly inFlight = new Map<string, Promise<Delivered>>();
+  private readonly since = new Map<string, Backoff>();
+  private readonly inFlight = new Map<string, { lane: Lane<Name, Value>; run: Promise<Delivered> }>();
   private indexed = false;
 
   constructor(private readonly fact: Fact<Name, Value>, private readonly holder: DeliveryHolder<Name, Value>) {
     this.owner = new FactOwner(holder.sql);
     this.delivers = holder.delivers ?? (() => true);
+    nameFollowers(holder.sql, fact, () => holder.followers().map(({ name }) => name));
   }
 
   /** True while `follower` has not answered for the latest version of `key`. */
@@ -111,27 +132,69 @@ export class FactDelivery<Name extends string, Value> {
   }
 
   /**
-   * Sends every owed lane what it is owed, and again for a version numbered during its send; a call during a lane's
-   * send shares it. Books the alarm before the sends leave and after they end; a call that sends nothing books nothing.
+   * Every lane the delivery owes and will send, earliest next try first, `OWED_LISTED` per follower at most: a key
+   * changed since the follower's last review is owed and due at once unless its lane is already dated. Writes nothing.
    */
+  owed(): OwedLane[] {
+    this.requireIndex();
+    const { sql } = this.holder;
+    const byNextTry = (left: OwedLane, right: OwedLane) => left.nextAt - right.nextAt;
+    return this.holder.followers().flatMap(({ name }) => {
+      const lanes = new Map<string, OwedLane>();
+      for (const row of [
+        ...sql.exec<Unreviewed>(UNREVIEWED, name, this.fact.name, this.fact.name, name, OWED_LISTED).toArray(),
+        ...sql.exec<Unreviewed>(DATED, this.fact.name, name, OWED_LISTED).toArray(),
+      ]) {
+        const cursor = lanes.has(row.key) ? null : this.owedCursor(row);
+        if (cursor === null) continue;
+        // A lane in flight holds the retry dated for its send, should it not be answered: it is being tried now.
+        const nextAt = this.inFlight.has(laneId(row.key, name)) ? 0 : row.due ?? 0;
+        lanes.set(row.key, { key: row.key, follower: name, owed: { gen: row.gen, seq: row.seq }, answered: cursor.answered, nextAt });
+      }
+      return [...lanes.values()].sort(byNextTry).slice(0, OWED_LISTED);
+    }).sort(byNextTry);
+  }
+
+  /** `deliverDue` now: the run a write makes, sending what it made due. */
   deliver(): Promise<DeliveredTo> {
-    return this.deliverTo(null);
+    return this.deliverDue(Date.now());
   }
 
-  /** As `deliver`, for the lanes whose retry has come (the alarm's run). */
-  deliverDue(now: number): Promise<DeliveredTo> {
-    return this.deliverTo(now);
-  }
-
-  private async deliverTo(dueBy: number | null): Promise<DeliveredTo> {
+  /**
+   * Sends each lane due by `now` what it is owed, and again for a version numbered during its send; a lane in backoff
+   * waits for its retry, whatever changed. Shares every lane in flight. Books the alarm before the sends leave and after
+   * they end; a call that sends nothing books nothing.
+   */
+  async deliverDue(now: number): Promise<DeliveredTo> {
     this.requireIndex();
     const followers = this.holder.followers();
     for (const { name } of followers) this.review(name);
-    const sending = this.due(followers, dueBy);
-    const starting = sending.filter((lane) => !this.inFlight.has(lane.id));
-    for (const lane of starting) this.retryLater(lane);
+    return this.run(this.due(followers, now), () => true);
+  }
+
+  /**
+   * Sends `key` to each follower owed it, at once, whatever its lanes' retry: for a caller that waits on that one key (a
+   * person signing in), not for a write, which `deliver` serves. One try per lane, sharing a send in flight; an outage
+   * dates the next retry like every other send. No other key is tried.
+   */
+  async deliverKey(key: string): Promise<DeliveredTo> {
+    this.requireIndex();
+    const owed = this.delivers(key) ? this.holder.followers().filter(({ name }) => this.owes(key, name)) : [];
+    for (const { name } of owed) {
+      // A lane never reviewed holds no row to date its retry on; one without a stamp stays unreviewed, its due kept.
+      this.holder.sql.exec('INSERT INTO fact_cursor (fact, key, follower, life) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING', this.fact.name, key, name, FIRST_CURSOR.life);
+    }
+    const lanes = owed.map((follower) => ({ id: laneId(key, follower.name), key, follower, due: this.dueOf(key, follower.name) ?? 0 }));
+    return this.run(lanes, (lane) => lane.key === key);
+  }
+
+  /** Starts `lanes` but those in flight, and answers for every lane in flight that `awaited` names once it ends. */
+  private async run(lanes: readonly Lane<Name, Value>[], awaited: (lane: Lane<Name, Value>) => boolean): Promise<DeliveredTo> {
+    const starting = lanes.filter((lane) => !this.inFlight.has(lane.id)).map((lane) => ({ lane, backoff: this.retryLater(lane) }));
     const booked = starting.length === 0 ? Promise.resolve() : this.holder.scheduleAlarm();
-    const answers = await Promise.all(sending.map(async (lane) => ({ key: lane.key, follower: lane.follower.name, delivered: await (this.inFlight.get(lane.id) ?? this.start(lane, booked)) })));
+    for (const { lane, backoff } of starting) this.start(lane, backoff, booked);
+    const answering = [...this.inFlight.values()].filter(({ lane }) => awaited(lane));
+    const answers = await Promise.all(answering.map(async ({ lane, run }) => ({ key: lane.key, follower: lane.follower.name, delivered: await run })));
     if (starting.length > 0) await this.holder.scheduleAlarm();
     return answers;
   }
@@ -150,8 +213,7 @@ export class FactDelivery<Name extends string, Value> {
     do {
       page = sql.exec<Unreviewed>(UNREVIEWED, follower, this.fact.name, this.fact.name, follower, DELIVERY_RUN_LANES).toArray();
       for (const row of page) {
-        const cursor = row.life === null ? FIRST_CURSOR : cursorOf({ life: row.life, gen: row.answered_gen, seq: row.answered_seq });
-        const owed = owes(cursor, { gen: row.gen, seq: row.seq }) && this.delivers(row.key);
+        const owed = this.owedCursor(row) !== null;
         const due = this.inFlight.has(laneId(row.key, follower)) ? row.due : owed ? row.due ?? 0 : null;
         sql.exec(
           'INSERT INTO fact_cursor (fact, key, follower, life, stamp, due) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (fact, key, follower) DO UPDATE SET stamp = excluded.stamp, due = excluded.due',
@@ -163,44 +225,50 @@ export class FactDelivery<Name extends string, Value> {
     } while (page.length === DELIVERY_RUN_LANES);
   }
 
+  /** The follower's cursor of the row's key while the lane is owed and delivered; null while there is nothing to send. */
+  private owedCursor(row: Unreviewed): Cursor | null {
+    const cursor = row.life === null ? FIRST_CURSOR : cursorOf({ life: row.life, gen: row.answered_gen, seq: row.answered_seq });
+    return owes(cursor, { gen: row.gen, seq: row.seq }) && this.delivers(row.key) ? cursor : null;
+  }
+
   /**
-   * The lanes due by `dueBy` (any date if null), earliest first, `DELIVERY_RUN_LANES` at most. A lane in flight is
-   * shared; one no longer delivered is cleared. A dated lane answered outside this delivery is found current when sent.
+   * The lanes due by `now`, earliest first, `DELIVERY_RUN_LANES` at most. One no longer delivered is cleared, backoff
+   * and all, unless in flight. A dated lane answered outside this delivery is found current when sent.
    */
-  private due(followers: readonly DeliveryFollower<Name, Value>[], dueBy: number | null): Lane<Name, Value>[] {
+  private due(followers: readonly DeliveryFollower<Name, Value>[], now: number): Lane<Name, Value>[] {
     const { sql } = this.holder;
     const dated = followers.flatMap((follower) => sql.exec<{ key: string; due: number }>(
       'SELECT key, due FROM fact_cursor WHERE fact = ? AND follower = ? AND due IS NOT NULL AND due <= ? ORDER BY due LIMIT ?',
-      this.fact.name, follower.name, dueBy ?? Number.MAX_SAFE_INTEGER, DELIVERY_RUN_LANES,
+      this.fact.name, follower.name, now, DELIVERY_RUN_LANES,
     ).toArray().map(({ key, due }) => ({ id: laneId(key, follower.name), key, follower, due })));
     const lanes = dated.sort((left, right) => left.due - right.due).slice(0, DELIVERY_RUN_LANES);
     return lanes.filter(({ id, key, follower }) => {
       if (this.inFlight.has(id) || this.delivers(key)) return true;
       this.date(key, follower.name, null);
+      this.since.delete(id);
       return false;
     });
   }
 
   /** The lane's run, held as its one send in flight until it ends. */
-  private start(lane: Lane<Name, Value>, booked: Promise<void>): Promise<Delivered> {
-    const run = booked.then(() => this.deliverOwed(lane)).finally(() => {
+  private start(lane: Lane<Name, Value>, backoff: Backoff, booked: Promise<void>): void {
+    const run = booked.then(() => this.deliverOwed(lane, backoff)).finally(() => {
       this.inFlight.delete(lane.id);
     });
-    this.inFlight.set(lane.id, run);
-    return run;
+    this.inFlight.set(lane.id, { lane, run });
   }
 
   /**
    * Sends until the lane is owed nothing or is unreachable; a send after the first books its own retry first. A lane
    * read as owed nothing is cleared in the same turn; an unreachable one keeps its retry.
    */
-  private async deliverOwed(lane: Lane<Name, Value>): Promise<Delivered> {
+  private async deliverOwed(lane: Lane<Name, Value>, first: Backoff): Promise<Delivered> {
     const { key, follower } = lane;
-    let delivered = await this.send(lane);
+    let delivered = await this.send(lane, first);
     while (delivered.kind !== 'unreachable' && this.owes(key, follower.name)) {
-      this.retryLater(lane);
+      const backoff = this.retryLater(lane);
       await this.holder.scheduleAlarm();
-      delivered = await this.send(lane);
+      delivered = await this.send(lane, backoff);
     }
     if (delivered.kind === 'unreachable') return delivered;
     this.date(key, follower.name, null);
@@ -208,24 +276,37 @@ export class FactDelivery<Name extends string, Value> {
     return delivered;
   }
 
-  /** Dates the lane's retry, should the send about to leave not be answered. */
-  private retryLater({ id, key, follower }: Lane<Name, Value>): void {
+  /**
+   * Dates the lane's retry, should the send about to leave not be answered. A backoff starts at the first try this
+   * object makes since the lane's last answer, and is held until an answer. That start is the outage's when the lane was
+   * due at once (0): not tried since its last answer, or asked for, since an ask starts the lane's new life. A lane
+   * holding a retry (above 0) was left unanswered before the object started, evicted in between: the outage's start is
+   * not known. A lane in flight comes here after its own send was answered: its start is this send.
+   */
+  private retryLater({ id, key, follower, due }: Lane<Name, Value>): Backoff {
     const now = Date.now();
-    const since = this.since.get(id) ?? now;
-    this.since.set(id, since);
-    this.date(key, follower.name, deliveryRetryAt(since, now));
+    const { at, known } = this.since.get(id) ?? { at: now, known: this.inFlight.has(id) || due === 0 };
+    const backoff = { at, known, retryAt: deliveryRetryAt(at, now) };
+    this.since.set(id, backoff);
+    this.date(key, follower.name, backoff.retryAt);
+    return backoff;
   }
 
   private date(key: string, follower: string, due: number | null): void {
     this.holder.sql.exec('UPDATE fact_cursor SET due = ? WHERE fact = ? AND key = ? AND follower = ?', due, this.fact.name, key, follower);
   }
 
-  /** One send, its outage or refusal logged. */
-  private async send({ id, key, follower }: Lane<Name, Value>): Promise<Delivered> {
+  private dueOf(key: string, follower: string): number | null {
+    return this.holder.sql.exec<{ due: number | null }>('SELECT due FROM fact_cursor WHERE fact = ? AND key = ? AND follower = ?', this.fact.name, key, follower).toArray()[0]?.due ?? null;
+  }
+
+  /** One send, its outage (what failed, since when, and the next try) or refusal logged. */
+  private async send({ id, key, follower }: Lane<Name, Value>, { at, known, retryAt }: Backoff): Promise<Delivered> {
     const delivered = await this.owner.deliver(this.fact, key, () => this.holder.read(key), follower);
     const about = `${this.fact.name} ${key} to ${follower.name}`;
     if (delivered.kind === 'unreachable') {
-      console.error(`${about} was not answered: ${delivered.reason}; tried again with backoff`);
+      const failing = known ? `failing for ${Math.round((Date.now() - at) / 1000)} s` : 'failing since before this object started, for a time not known';
+      console.error(`${about} was not answered: ${delivered.reason}; ${failing}; next try at ${new Date(retryAt).toISOString()}`);
       return delivered;
     }
     this.since.delete(id);

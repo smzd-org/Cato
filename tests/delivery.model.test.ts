@@ -10,8 +10,12 @@
  * replaying its path on a fresh object. A lane's retry is the backoff since its first send unanswered (`since`, lost on
  * a stop), or now for an owed lane never tried. The object starts from fresh tables, or from tables upgraded over more
  * keys than one run's cap that both followers answered through 0.1's owner path, or from those after a stay on 0.1
- * that numbered and answered each key again: either way those keys are current and unreviewed. Promises:
+ * that numbered and answered each key again: either way those keys are current and unreviewed. In one world follower b
+ * joins the delivery later (a release that adds it), and a's holder forgets the key as it would once a answers (naming
+ * a, as an effect's forget did in 0.2.0), so a forget can land before b's first review, when b holds no row. Promises:
  *   booked before it leaves: as a send leaves, the alarm is booked at or before that lane's retry;
+ *   not early: no send leaves before its lane's retry, whichever call runs the delivery;
+ *   kept: a forget drops the key only while no follower the delivery names is owed it;
  *   none unbooked: after every step, each owed lane has the alarm booked at or before its retry, or an alarm run under
  *     way;
  *   no booking without a send: a call that sends nothing books nothing (a holder whose booking plans other work, as
@@ -42,14 +46,17 @@ const siteVersion = defineFact({ name: 'site.version', shape: z.string() });
 const OLD_KEYS = DELIVERY_RUN_LANES + 1;
 
 type History = 'fresh' | 'upgraded' | 'back from 0.1';
-type Budget = { touches: number; outages: number; refusals: number; stops: number };
+/** `joins`: 1 while b is yet to join the delivery, 0 where it is named from the start. */
+type Budget = { touches: number; outages: number; refusals: number; stops: number; joins: number; forgets: number };
 type Event =
   | { kind: 'touch' }
   | { kind: 'change' }
   | { kind: 'deliver' }
   | { kind: 'fire' }
   | { kind: 'arrive'; index: number; outcome: 'answer' | 'outage' | 'refuse' }
-  | { kind: 'stop' };
+  | { kind: 'stop' }
+  | { kind: 'join' }
+  | { kind: 'forget' };
 
 type Send = { to: Name; version: Version; life: number; instance: number; reply: (answer: ApplyAnswer | Error) => void };
 
@@ -78,9 +85,15 @@ class World {
   refusedHeard: Record<Name, Version | null> = { a: null, b: null };
   breaches: string[] = [];
 
-  constructor() {
+  /** `joined`: b is named by the delivery, from the start or once it joined. */
+  constructor(public joined: boolean) {
     FactOwner.install(this.sql);
     this.delivery = this.start();
+  }
+
+  /** The followers the delivery names now. */
+  named(): readonly Name[] {
+    return this.joined ? FOLLOWERS : ['a'];
   }
 
   /** The tables the walk starts from: the index is laid after what 0.1 answered, and a stay on 0.1 answers it all again. */
@@ -118,7 +131,7 @@ class World {
     }));
     return new FactDelivery(siteVersion, {
       sql: this.sql, read: () => JSON.stringify(this.owner.version(siteVersion, KEY)),
-      followers: () => followers,
+      followers: () => followers.filter(({ name }) => this.named().some((to) => to === name)),
       scheduleAlarm: () => {
         this.bookings += 1;
         return this.book();
@@ -137,6 +150,8 @@ class World {
   private leaves(to: Name, version: Version): void {
     const refused = this.refusedHeard[to];
     if (refused !== null && !newer(version, refused)) this.breaches.push(`refused once: ${to} sent ${JSON.stringify(version)} again after refusing it`);
+    const owedRetry = this.retryAt[to];
+    if (owedRetry !== null && this.now < owedRetry) this.breaches.push(`not early: ${to}'s send left at ${this.at(this.now)}, before its retry at ${this.at(owedRetry)}`);
     const since = this.since[to] ?? this.now;
     const retry = deliveryRetryAt(since, this.now);
     if (this.alarm === null || this.alarm > retry) {
@@ -169,9 +184,21 @@ class World {
         if (this.alarmRunning && (this.alarm === null || this.alarm > this.now)) this.alarm = this.now;
         this.alarmRunning = false;
         break;
+      case 'join':
+        // The release that names b books the alarm at its start, as the event that makes work does.
+        this.joined = true;
+        if (this.alarm === null || this.alarm > this.now) this.alarm = this.now;
+        break;
+      case 'forget': this.forget(); break;
     }
     await settle();
     this.checkBooked();
+  }
+
+  /** a's holder forgets the key: it may drop the key only while no follower the delivery names is owed it. */
+  private forget(): void {
+    const owed = this.named().filter((to) => this.owes(to));
+    if (this.owner.forget(siteVersion, KEY) && owed.length > 0) this.breaches.push(`kept: the key was forgotten while ${owed.join(' and ')} was owed it`);
   }
 
   /** The alarm's handler: what is due, then its own booking of what is next. */
@@ -230,7 +257,7 @@ class World {
 
   private checkBooked(): void {
     if (this.alarmRunning) return;
-    for (const to of FOLLOWERS) {
+    for (const to of this.named()) {
       const due = this.retryAt[to] ?? this.now;
       if (this.owes(to) && (this.alarm === null || this.alarm > due)) {
         this.breaches.push(`none unbooked: ${to} is owed from ${this.at(due)} with the alarm at ${this.at(this.alarm)}`);
@@ -239,7 +266,7 @@ class World {
   }
 
   checkIndependent(): void {
-    for (const to of FOLLOWERS) {
+    for (const to of this.named()) {
       const inFlight = this.sends.some((send) => send.to === to && send.instance === this.instance);
       if (this.owes(to) && !inFlight && !this.failed[to] && !this.delivery.isDue(this.now)) {
         this.breaches.push(`independent: ${to} is owed, never failed, and nothing is due at ${this.at(this.now)}`);
@@ -255,7 +282,7 @@ class World {
       else break;
     }
     const latest = this.owner.version(siteVersion, KEY);
-    for (const to of FOLLOWERS) {
+    for (const to of this.named()) {
       if (this.owes(to)) return `converge: ${to} still owed at rest`;
       const held = this.held[to];
       const refused = this.refusedHeard[to];
@@ -290,7 +317,7 @@ function moves(world: World, budget: Budget): { event: Event; budget: Budget }[]
     next.push({ event: { kind: 'touch' }, budget: { ...budget, touches: budget.touches - 1 } });
     next.push({ event: { kind: 'change' }, budget: { ...budget, touches: budget.touches - 1 } });
   }
-  if (FOLLOWERS.some((to) => world.owes(to))) next.push({ event: { kind: 'deliver' }, budget });
+  if (world.named().some((to) => world.owes(to))) next.push({ event: { kind: 'deliver' }, budget });
   if (world.alarm !== null && !world.alarmRunning) next.push({ event: { kind: 'fire' }, budget });
   world.sends.forEach((_, index) => {
     next.push({ event: { kind: 'arrive', index, outcome: 'answer' }, budget });
@@ -298,11 +325,13 @@ function moves(world: World, budget: Budget): { event: Event; budget: Budget }[]
     if (budget.refusals > 0) next.push({ event: { kind: 'arrive', index, outcome: 'refuse' }, budget: { ...budget, refusals: budget.refusals - 1 } });
   });
   if (budget.stops > 0) next.push({ event: { kind: 'stop' }, budget: { ...budget, stops: budget.stops - 1 } });
+  if (budget.joins > 0) next.push({ event: { kind: 'join' }, budget: { ...budget, joins: budget.joins - 1 } });
+  if (budget.forgets > 0) next.push({ event: { kind: 'forget' }, budget: { ...budget, forgets: budget.forgets - 1 } });
   return next;
 }
 
-async function replay(history: History, path: readonly Event[]): Promise<World> {
-  const world = new World();
+async function replay(history: History, joinsLater: boolean, path: readonly Event[]): Promise<World> {
+  const world = new World(!joinsLater);
   await world.lay(history);
   for (const event of path) await world.apply(event);
   return world;
@@ -314,7 +343,7 @@ async function search({ history, budget }: { history: History; budget: Budget })
   for (let head = 0; head < queue.length; head += 1) {
     const node = queue[head];
     if (node === undefined) continue;
-    const world = await replay(history, node.path);
+    const world = await replay(history, budget.joins > 0, node.path);
     const key = world.key(node.budget);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -330,11 +359,12 @@ async function search({ history, budget }: { history: History; budget: Budget })
 }
 
 const WORLDS = {
-  'two changes, an outage and a stop mid-send': { history: 'fresh', budget: { touches: 2, outages: 1, refusals: 0, stops: 1 } },
-  'two changes, two outages': { history: 'fresh', budget: { touches: 2, outages: 2, refusals: 0, stops: 0 } },
-  'a refusal, an outage and a stop': { history: 'fresh', budget: { touches: 2, outages: 1, refusals: 1, stops: 1 } },
-  'upgraded over keys 0.1 answered: a change, an outage and a stop': { history: 'upgraded', budget: { touches: 1, outages: 1, refusals: 0, stops: 1 } },
-  'back from a stay on 0.1: a change, an outage and a stop': { history: 'back from 0.1', budget: { touches: 1, outages: 1, refusals: 0, stops: 1 } },
+  'two changes, an outage and a stop mid-send': { history: 'fresh', budget: { touches: 2, outages: 1, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
+  'two changes, two outages': { history: 'fresh', budget: { touches: 2, outages: 2, refusals: 0, stops: 0, joins: 0, forgets: 0 } },
+  'a refusal, an outage and a stop': { history: 'fresh', budget: { touches: 2, outages: 1, refusals: 1, stops: 1, joins: 0, forgets: 0 } },
+  'upgraded over keys 0.1 answered: a change, an outage and a stop': { history: 'upgraded', budget: { touches: 1, outages: 1, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
+  'back from a stay on 0.1: a change, an outage and a stop': { history: 'back from 0.1', budget: { touches: 1, outages: 1, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
+  'b joins and a forgets, around b\'s first review': { history: 'fresh', budget: { touches: 2, outages: 0, refusals: 0, stops: 0, joins: 1, forgets: 1 } },
 } satisfies Record<string, { history: History; budget: Budget }>;
 
 describe('one key delivered to two followers under one alarm, every order', () => {

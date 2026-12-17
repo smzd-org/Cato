@@ -1,6 +1,6 @@
 {
   "name": "@smzd/cato",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Sync engine between Cloudflare Durable Objects",
   "license": "Apache-2.0",
   "repository": {

@@ -52,9 +52,10 @@ checks drive them over every order of sends, losses, restarts, restores and rewi
 | `owner.ask(fact, key, follower)` | A follower asks for the fact again (for example after it was rebuilt). It starts a new life for that follower's cursor and is owed whatever the owner holds. |
 | `owner.started(fact, key, unsent)`, `owner.restored(fact, key, gen)` | Number a change the previous release made but never sent, and a restore. `gen` comes from the restore's authority: `FRESH_KEY_GEN` for a key no follower has held. |
 | `owner.followers`, `owes`, `version`, `followed` | Read cursors, and relay a fact you follow as an owner of your own. |
-| `owner.forget(fact, key, followers)` | Drops a one-time key (like an ended sign-in) once no listed follower is owed it. Never reuse it: it is numbered from the start, so followers ignore it and receivers take it as already done. |
+| `owner.forget(fact, key, followers?)` | Drops a one-time key (like an ended sign-in) once no follower of the fact in the object is owed it. Every `FactDelivery` and `EffectDelivery` built over the same storage names its own followers, including one that has not reviewed the key yet. List in `followers` only the followers you deliver to by hand with `owner.deliver`. While one is owed, it returns `false` and writes nothing. Build an object's deliveries with the object, so every follower is known before a forget. An effect's `forget(key)` goes through it: call it from each effect's `answered`, and the last effect to answer drops the key. Never reuse a forgotten key: it is numbered from the start, so followers ignore it and receivers take it as already done. |
 | `defineFollow(fact, { held, write })` | The follower side. `apply(tx, delivered)` decodes the delivery, then writes it only over an older version. It answers `applied`, `held`, `absent` (there is no row for the key) or `refused` (the delivery did not decode), and never throws on input. |
-| `FactDelivery`, `EffectDelivery` | Deliver every owed key to every follower from the object's alarm. Each (key, follower) lane runs on its own, so one unreachable follower holds up no other. A lane allows one send in flight, and retries back off from 2 s to 5 min. A run sends at most `DELIVERY_RUN_LANES` (32) lanes, and each change is reviewed once per follower, so clearing a backlog costs a few SQL calls per key. `delivers(key)`, if given, leaves a key owed and unsent; it is asked again when the key changes or is asked for. |
+| `FactDelivery`, `EffectDelivery` | Deliver every owed key to every follower from the object's alarm. Each (key, follower) lane runs on its own, so one unreachable follower holds up no other. A lane allows one send in flight, and retries back off from 2 s to 5 min. No write and no alarm tries a lane before its retry: `deliver()` after a write is `deliverDue(Date.now())`, so it sends what is due and shares every send in flight. A new version of a lane in backoff waits for that retry too. A lane its follower asked for (`owner.ask`) is due at once. `deliverKey(key)` (on `FactDelivery`) is for a caller that waits on one key, such as a person signing in: it sends that key to each follower owed it at once, whatever the retry, one try per lane, shares a send in flight, and on an outage dates the next retry like every other send. It tries no other key. A run sends at most `DELIVERY_RUN_LANES` (32) lanes, and each change is reviewed once per follower, so clearing a backlog costs a few SQL calls per key. `delivers(key)`, if given, leaves a key owed and unsent; it is asked again when the key changes or is asked for. |
+| `delivery.owed()` | Lists the lanes (`OwedLane[]`) a `FactDelivery` or `EffectDelivery` still owes, with the version owed, the last answered and the next try. It writes nothing. See [When a copy is stale](#when-a-copy-is-stale). |
 | `scheduleAlarm` (the holder's) | Books the object's alarm no later than `nextAt`, keeping the object's other work. A delivery calls it only around its own sends: once before they leave, and no send leaves until it resolves; and once after they end. A call that sends nothing does not call it, in the alarm's run too, so the object's `alarm()` books its own next run, `nextAt` among it. |
 | `defineEffect(fact, { name, run })` | An outside effect, delivered as follower `effect:<name>`. `run(envelope, idempotencyKey)` answers `done`, `gone` or `refused`, which all settle the cursor, or throws on an outage, which settles nothing. |
 | `defineCommandFact({ name, shape, refusal, step, settles })`, `owner.change(...)` | A fact the owner changes on a caller's request. `step` decides each command against the value the owner holds. A repeated `commandId` gets the answer that was kept for it. `write` stores the changed value and must number the change its followers take (`owner.touch`); `change` itself numbers nothing. `FactOwner.installCommands(sql)` creates `fact_command`. |
@@ -161,6 +162,44 @@ export class Shelf extends DurableObject<Env> {
 
 `tests/fixtures/fact-objects.ts` drives an owner and a follower through commands and restores, and
 `tests/facts.workers.test.ts` runs them in workerd.
+
+## When a copy is stale
+
+Ask the owner object what its delivery still owes. `delivery.owed()` (on `FactDelivery` and `EffectDelivery`) lists
+each owed lane, the earliest next try first. Each lane gives the key, the follower, the version owed, the version the
+follower last answered for, and when the lane is next tried. The read writes nothing, and it lists at most 100 lanes
+per follower, so its cost stays the same whatever the backlog.
+
+```ts
+// In the note above, behind an operator-only route.
+owed() {
+  return this.delivery.owed();
+}
+// [{ key: 'n1', follower: 'shelf', owed: { gen: 1, seq: 4 }, answered: { gen: 1, seq: 3 }, nextAt: 1797529262000 }]
+```
+
+`nextAt` is 0 for a lane being tried now, or due at once because its key changed or its follower asked and it has not
+been tried since. A later time is a retry after an outage. `answered: null` means the follower has answered nothing in
+its current life. A listed lane is owed.
+
+Every failed try is logged with what failed, how long the lane has been failing, and when it is next tried:
+
+```
+note.title n1 to shelf was not answered: shelf unreachable; failing for 42 s; next try at 2026-12-17T17:41:02.000Z
+```
+
+The time counts from the first try the object made since the lane was last answered. An ask starts the lane's new
+life, so a lane first tried after its follower asked counts from that try. A lane the object first finds already
+holding a retry has been failing since before the object was evicted, and the line says its start is not known:
+`failing since before this object started, for a time not known`.
+
+To resend a lane, use the calls Cato already has:
+
+- `delivery.deliverKey(key)` (on `FactDelivery`) tries the key's owed lanes now, whatever their retry. Use it once
+  the follower is back.
+- `owner.ask(fact, key, follower)`, then `delivery.deliver()`, owes the follower the latest value again in a new life,
+  even when it answered for that version or refused it. Use it when the follower lost its copy, or refused a version
+  it can now take. A follower that still holds the latest version answers `held` and keeps its copy.
 
 ## Requirements
 
