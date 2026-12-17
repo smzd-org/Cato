@@ -2,7 +2,9 @@
  * Explicit-state search over every order of one key delivered to two followers by the real `FactDelivery`, over the
  * object's own SQLite and its one alarm: the owner changes the key and books the alarm for now (the event that makes
  * work books it), a request changes the key and delivers it in the same call, booking nothing itself (as Mailupt's
- * address move does), a delivery run starts, each send arrives and is answered or fails (an outage, or a refusal for good),
+ * address move does), a delivery run starts, each send arrives and is answered (taken, or refused for good on the
+ * follower's own state) or fails (an outage, or `unreadable` from a follower still on a release that cannot read it,
+ * whose later answers are its fixed release's),
  * the object stops with sends in flight (their answers are lost, the sends still arrive; an alarm run cut short runs
  * again, as Durable Objects retry it), and the alarm fires: its handler runs `deliverDue`, then books `nextAt`, as the
  * holder contract asks of every alarm. The holder books as SMZD's do, never later than it is booked, after a storage
@@ -21,9 +23,10 @@
  *   no booking without a send: a call that sends nothing books nothing (a holder whose booking plans other work, as
  *     Mailupt's roster does mid-run, would be pinned to now);
  *   converge: from every reachable state, with no more failures and only the booked alarm waking the object, each
- *     follower comes to hold the key's latest version or to have refused it, and nothing is owed;
- *   independent: a follower owed with no send in flight and no outage since its last answer (a send a stop cut off
- *     counts as one) is due now, whatever the other follower's outages;
+ *     follower comes to hold the key's latest version, a version it could not read included, or to have refused it, and
+ *     nothing is owed;
+ *   independent: a follower owed with no send in flight and no outage or unread send since its last answer (a send a stop
+ *     cut off counts as one) is due now, whatever the other follower's;
  *   refused once: no follower is sent a version again after its refusal of that version was settled.
  * Mutants are made by editing the production source and rerunning this file.
  */
@@ -47,13 +50,13 @@ const OLD_KEYS = DELIVERY_RUN_LANES + 1;
 
 type History = 'fresh' | 'upgraded' | 'back from 0.1';
 /** `joins`: 1 while b is yet to join the delivery, 0 where it is named from the start. */
-type Budget = { touches: number; outages: number; refusals: number; stops: number; joins: number; forgets: number };
+type Budget = { touches: number; outages: number; unreadable: number; refusals: number; stops: number; joins: number; forgets: number };
 type Event =
   | { kind: 'touch' }
   | { kind: 'change' }
   | { kind: 'deliver' }
   | { kind: 'fire' }
-  | { kind: 'arrive'; index: number; outcome: 'answer' | 'outage' | 'refuse' }
+  | { kind: 'arrive'; index: number; outcome: 'answer' | 'outage' | 'unreadable' | 'refuse' }
   | { kind: 'stop' }
   | { kind: 'join' }
   | { kind: 'forget' };
@@ -75,7 +78,7 @@ class World {
   /** How often the delivery called the holder's `scheduleAlarm`. */
   bookings = 0;
   held: Record<Name, Version | null> = { a: null, b: null };
-  /** Per follower: an outage since its last answer. */
+  /** Per follower: an outage or unread send since its last answer. */
   failed = { a: false, b: false };
   /** Per follower: when its first send since its last answer left (the backoff's start, lost on a stop). */
   since: Record<Name, number | null> = { a: null, b: null };
@@ -226,28 +229,29 @@ class World {
     }, () => undefined);
   }
 
-  /** The follower takes the send by `answerDelivery`, fails, or refuses; only the live object hears the answer. */
-  private arrive(index: number, outcome: 'answer' | 'outage' | 'refuse'): void {
+  /**
+   * The follower takes the send by `answerDelivery`, fails, cannot read it, or refuses it for good, the last two writing
+   * nothing; only the live object hears the answer. An `unreadable` answer leaves the lane unanswered, its retry kept,
+   * as an outage does; a refusal is an answer.
+   */
+  private arrive(index: number, outcome: 'answer' | 'outage' | 'unreadable' | 'refuse'): void {
     const [send] = this.sends.splice(index, 1);
     if (send === undefined) throw new Error(`no send at ${index}`);
-    const live = send.instance === this.instance;
-    if (outcome === 'outage') {
-      if (live) this.failed[send.to] = true;
-      if (live) send.reply(new Error('unreached'));
+    if (send.instance !== this.instance) {
+      if (outcome === 'answer' && answerDelivery({ version: this.held[send.to] }, send.version).kind === 'applied') this.held[send.to] = send.version;
       return;
     }
-    let answer: ApplyAnswer;
-    if (outcome === 'refuse') answer = { kind: 'refused', reason: 'malformed' };
-    else {
-      const held = this.held[send.to];
-      answer = answerDelivery({ version: held }, send.version);
-      if (answer.kind === 'applied') this.held[send.to] = send.version;
+    if (outcome === 'outage' || outcome === 'unreadable') {
+      this.failed[send.to] = true;
+      send.reply(outcome === 'outage' ? new Error('unreached') : { kind: 'unreadable', reason: 'does not decode' });
+      return;
     }
-    if (!live) return;
+    const answer: ApplyAnswer = outcome === 'refuse' ? { kind: 'refused', reason: 'held by another member' } : answerDelivery({ version: this.held[send.to] }, send.version);
+    if (outcome === 'refuse') this.refusedHeard[send.to] = send.version;
+    if (answer.kind === 'applied') this.held[send.to] = send.version;
     this.failed[send.to] = false;
     this.since[send.to] = null;
     this.retryAt[send.to] = null;
-    if (outcome === 'refuse') this.refusedHeard[send.to] = send.version;
     send.reply(answer);
   }
 
@@ -322,6 +326,7 @@ function moves(world: World, budget: Budget): { event: Event; budget: Budget }[]
   world.sends.forEach((_, index) => {
     next.push({ event: { kind: 'arrive', index, outcome: 'answer' }, budget });
     if (budget.outages > 0) next.push({ event: { kind: 'arrive', index, outcome: 'outage' }, budget: { ...budget, outages: budget.outages - 1 } });
+    if (budget.unreadable > 0) next.push({ event: { kind: 'arrive', index, outcome: 'unreadable' }, budget: { ...budget, unreadable: budget.unreadable - 1 } });
     if (budget.refusals > 0) next.push({ event: { kind: 'arrive', index, outcome: 'refuse' }, budget: { ...budget, refusals: budget.refusals - 1 } });
   });
   if (budget.stops > 0) next.push({ event: { kind: 'stop' }, budget: { ...budget, stops: budget.stops - 1 } });
@@ -359,12 +364,13 @@ async function search({ history, budget }: { history: History; budget: Budget })
 }
 
 const WORLDS = {
-  'two changes, an outage and a stop mid-send': { history: 'fresh', budget: { touches: 2, outages: 1, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
-  'two changes, two outages': { history: 'fresh', budget: { touches: 2, outages: 2, refusals: 0, stops: 0, joins: 0, forgets: 0 } },
-  'a refusal, an outage and a stop': { history: 'fresh', budget: { touches: 2, outages: 1, refusals: 1, stops: 1, joins: 0, forgets: 0 } },
-  'upgraded over keys 0.1 answered: a change, an outage and a stop': { history: 'upgraded', budget: { touches: 1, outages: 1, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
-  'back from a stay on 0.1: a change, an outage and a stop': { history: 'back from 0.1', budget: { touches: 1, outages: 1, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
-  'b joins and a forgets, around b\'s first review': { history: 'fresh', budget: { touches: 2, outages: 0, refusals: 0, stops: 0, joins: 1, forgets: 1 } },
+  'two changes, an outage and a stop mid-send': { history: 'fresh', budget: { touches: 2, outages: 1, unreadable: 0, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
+  'two changes, two outages': { history: 'fresh', budget: { touches: 2, outages: 2, unreadable: 0, refusals: 0, stops: 0, joins: 0, forgets: 0 } },
+  'a value the follower reads once fixed, an outage and a stop': { history: 'fresh', budget: { touches: 2, outages: 1, unreadable: 1, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
+  'two changes and a refusal for good': { history: 'fresh', budget: { touches: 2, outages: 0, unreadable: 0, refusals: 1, stops: 0, joins: 0, forgets: 0 } },
+  'upgraded over keys 0.1 answered: a change, an outage and a stop': { history: 'upgraded', budget: { touches: 1, outages: 1, unreadable: 0, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
+  'back from a stay on 0.1: a change, an outage and a stop': { history: 'back from 0.1', budget: { touches: 1, outages: 1, unreadable: 0, refusals: 0, stops: 1, joins: 0, forgets: 0 } },
+  'b joins and a forgets, around b\'s first review': { history: 'fresh', budget: { touches: 2, outages: 0, unreadable: 0, refusals: 0, stops: 0, joins: 1, forgets: 1 } },
 } satisfies Record<string, { history: History; budget: Budget }>;
 
 describe('one key delivered to two followers under one alarm, every order', () => {

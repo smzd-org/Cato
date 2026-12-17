@@ -15,7 +15,7 @@ export type Projection<Tx, Row, Value, Written> = {
 /** What one delivery came to: the answer the owner receives, and what the write answered when there was one. */
 export type Followed<Written> = { answer: ApplyAnswer; written: Written | null };
 
-/** A follower of one fact: it never decides, it takes a newer version only and refuses what does not decode. */
+/** A follower of one fact: it never decides, it takes a newer version only and answers `unreadable` to what does not decode. */
 export type Follow<Tx, Written> = {
   /** Applies what an owner delivered inside the caller's transaction, decoded here where it enters. */
   apply: (tx: Tx, delivered: unknown) => Followed<Written>;
@@ -25,7 +25,7 @@ export function defineFollow<Name extends string, Value, Tx, Row, Written>(fact:
   return {
     apply: (tx, delivered) => {
       const decoded = decodeEnvelope(fact, delivered);
-      if (decoded.kind === 'refused') return { answer: decoded, written: null };
+      if (decoded.kind === 'unreadable') return { answer: decoded, written: null };
       const { key, value, version } = decoded.envelope;
       const held = projection.held(tx, key, value);
       const answer = answerDelivery(held, version);

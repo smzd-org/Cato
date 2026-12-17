@@ -4,6 +4,33 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-18
+
+### Fixed
+
+- **A copy its follower could not read catches up once it can.** You deploy an owner whose fact's value gains a field
+  or an enum value, and its follower's Worker, still on the release before, cannot decode the delivery. Cato 0.3
+  answered that `refused` and settled it: the copy stayed stale until the owner's next change, `owed()` did not list
+  it, and the log said "refused for good" once. A follower on 0.4.0 answers a delivery it cannot decode `unreadable`,
+  which settles nothing. `owner.deliver` reports it as `unreachable`, with the follower's reason after `unreadable:`,
+  and a delivery retries it with backoff like an outage: `owed()` lists the lane and each try is logged. Once the
+  follower's fix is deployed, its next retry, at most five minutes later, takes the version, with no one acting. A
+  delivery no release can read, an owner bug, is tried every five minutes until the owner's next change. The catch-up
+  needs the follower on 0.4.0: one still on 0.3.0 or earlier answers `refused`, which settles as before, and
+  `owner.ask` owes that version again.
+
+### Changed
+
+- **`ApplyAnswer` gains `unreadable`, and `decodeEnvelope` answers it.** `defineFollow`, and a follower that returns
+  `decodeEnvelope`'s failure, answer `unreadable` where they answered `refused`. A follower that checks
+  `decoded.kind === 'refused'` checks `'unreadable'` instead. `refused` is still a follower's answer about its own
+  state, which no resend mends: it settles and is logged as before. `Delivered` never carries `unreadable`. An owner
+  still on 0.3.0 settles an `unreadable` answer, as it settles every answer.
+- **An effect's `refused` stays final, and reports as `absent`.** It is the receiver's own answer about the work, so
+  it still settles, as `gone` does, and is logged as `<idempotency key> was refused for good: <reason>`. A receiver
+  that cannot read the request yet should make `run` throw, so it is tried again.
+- The package's description is "Monotonic sync engine for Cloudflare Durable Objects".
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

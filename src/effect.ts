@@ -1,4 +1,4 @@
-import type { ApplyAnswer, Version } from './core';
+import type { ApplyAnswer, Settling, Version } from './core';
 import { FactDelivery, type DeliveredTo, type DeliveryHolder, type OwedLane, type ScheduleAlarm } from './delivery';
 import type { Envelope, Fact } from './fact';
 import { FactOwner } from './owner';
@@ -18,15 +18,14 @@ export function effectKey(fact: string, key: string, version: Version): string {
 }
 
 /**
- * How a try settles the effect's cursor: `done` as a follower that took the version, `gone` as one that holds no row
- * for the key, `refused` as one that refused it. An outage settles nothing (null): the version stays owed until an
- * answer, never set aside.
+ * How a try settles the effect's cursor: `done` as a follower that took the version, `gone` and `refused` as one that
+ * holds no row for the key, since both are the receiver's answer about the work, which no retry mends. An outage
+ * settles nothing (null): the version stays owed until an answer, never set aside.
  */
-export function settlesEffect(tried: EffectTry, version: Version): ApplyAnswer | null {
+export function settlesEffect(tried: EffectTry, version: Version): Settling | null {
   switch (tried.kind) {
     case 'done': return { kind: 'applied', version };
-    case 'gone': return { kind: 'absent' };
-    case 'refused': return { kind: 'refused', reason: tried.reason };
+    case 'gone': case 'refused': return { kind: 'absent' };
     case 'outage': return null;
   }
 }
@@ -123,6 +122,7 @@ export class EffectDelivery<Name extends string, Value> {
     } catch (error) {
       tried = { kind: 'outage', reason: error instanceof Error ? error.message : String(error) };
     }
+    if (tried.kind === 'refused') console.error(`${idempotencyKey} was refused for good: ${tried.reason}`);
     const settles = settlesEffect(tried, envelope.version);
     if (settles === null) throw new Error(`${idempotencyKey} ${tried.kind === 'outage' ? tried.reason : tried.kind}`);
     return settles;

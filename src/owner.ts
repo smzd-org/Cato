@@ -1,5 +1,5 @@
 import { COMMAND_KEPT_MS, decideOwned, type OwnedAnswer, type OwnedCommandFact, type Refusal } from './command';
-import { FIRST_CURSOR, ZERO_VERSION, asked, newer, nextVersion, owes, restoredVersion, settledCursor, startedVersion, type ApplyAnswer, type Cursor, type Restored, type Version } from './core';
+import { FIRST_CURSOR, ZERO_VERSION, asked, newer, nextVersion, owes, restoredVersion, settledCursor, startedVersion, type ApplyAnswer, type Cursor, type Restored, type Settling, type Version } from './core';
 import type { Envelope, Fact } from './fact';
 import { validateNow } from './standard-schema';
 
@@ -87,8 +87,11 @@ export function nameFollowers(sql: SqlStorage, fact: Fact<string, unknown>, foll
   byFact.set(fact.name, [...byFact.get(fact.name) ?? [], followers]);
 }
 
-/** What one delivery came to: nothing owed, the follower's answer, or a failure to reach it and why. */
-export type Delivered = ApplyAnswer | { kind: 'current' } | { kind: 'unreachable'; reason: string };
+/**
+ * What one delivery came to: nothing owed, the follower's answer, or why the follower did not take it (unreached, or
+ * it could not read it), which settles nothing.
+ */
+export type Delivered = Settling | { kind: 'current' } | { kind: 'unreachable'; reason: string };
 
 type CursorRow = { life: number; gen: number | null; seq: number | null };
 
@@ -234,8 +237,10 @@ export class FactOwner {
   }
 
   /**
-   * Sends `follower` the key's latest value, if it is owed one, and settles its cursor on the answer. `read` is called
-   * in the same synchronous run that reads the version, so the value is the one that version names.
+   * Sends `follower` the key's latest value, if it is owed one, and settles its cursor on the answer. An `unreadable`
+   * answer settles nothing and is reported unreachable, sent again like an outage: a follower on an older release
+   * cannot read a newer value yet, and takes it once deployed. `read` is called in the same synchronous run that reads
+   * the version, so the value is the one that version names.
    */
   async deliver<Name extends string, Value>(fact: Fact<Name, Value>, key: string, read: () => Value, follower: { name: string; send: (envelope: Envelope<Name, Value>) => Promise<ApplyAnswer> }): Promise<Delivered> {
     const cursor = this.cursor(fact, key, follower.name);
@@ -248,6 +253,7 @@ export class FactOwner {
     } catch (error) {
       return { kind: 'unreachable', reason: error instanceof Error ? error.message : String(error) };
     }
+    if (answer.kind === 'unreadable') return { kind: 'unreachable', reason: `unreadable: ${answer.reason}` };
     // The cursor is read again: an ask that arrived during the send started a life this answer does not settle.
     this.writeCursor(fact, key, follower.name, settledCursor(this.cursor(fact, key, follower.name), envelope));
     return answer;

@@ -18,8 +18,8 @@ export type StandardIssue = { readonly message: string; readonly path?: readonly
 /**
  * Runs a shape inside the caller's synchronous turn. A shape that answers with a Promise cannot be used: a follower
  * applies inside its transaction and an owner reads a kept answer inside its own, so the fact is defined wrong. This
- * throws rather than refuse, since a refusal settles a delivery for good; the throw rolls the follower's transaction
- * back, the owner's send reads it as an outage, and the delivery stays owed until the shape is fixed.
+ * throws, naming the fact: the throw rolls the follower's transaction back, the owner's send reads it as an outage,
+ * and the delivery stays owed until the shape is fixed.
  */
 export function validateNow<Value>(fact: string, shape: StandardSchemaV1<unknown, Value>, value: unknown): { kind: 'valid'; value: Value } | { kind: 'invalid'; reason: string } {
   const result = shape['~standard'].validate(value);

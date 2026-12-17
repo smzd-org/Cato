@@ -50,13 +50,19 @@ export function restoredVersion(held: Version, gen: number): Restored {
 
 /**
  * A follower's answer to a delivered value: it took it, it already holds this version or a later one, it holds no row
- * for the key (deleted, moved away, its workspace destroyed), or it refused what arrived as malformed, for good.
+ * for the key (deleted, moved away, its workspace destroyed), it refused it for good, a reason about its own state that
+ * no resend mends, or it cannot read what arrived (`unreadable`: it does not decode), which the owner sends again,
+ * since the follower's later release may read it. A follower on Cato 0.3 answers a delivery it cannot read `refused`.
  */
 export type ApplyAnswer =
   | { kind: 'applied'; version: Version }
   | { kind: 'held'; version: Version }
   | { kind: 'absent' }
-  | { kind: 'refused'; reason: string };
+  | { kind: 'refused'; reason: string }
+  | { kind: 'unreadable'; reason: string };
+
+/** The answers that settle a follower's cursor: one it cannot read settles nothing. */
+export type Settling = Exclude<ApplyAnswer, { kind: 'unreadable' }>;
 
 /**
  * What a follower holds of one key: null when it holds no row for it; a row's version, null while the row has taken
@@ -102,8 +108,8 @@ export function asked(cursor: Cursor): Cursor {
 export type Delivery = { version: Version; life: number };
 
 /**
- * The cursor once the follower answered `delivery`: it settles on the version sent, whatever the answer, so it never
- * runs past what the owner holds; an answer from another life changes nothing.
+ * The cursor once the follower gave a `Settling` answer to `delivery`: it settles on the version sent, whichever the
+ * answer, so it never runs past what the owner holds; an answer from another life changes nothing.
  */
 export function settledCursor(cursor: Cursor, delivery: Delivery): Cursor {
   if (delivery.life !== cursor.life) return cursor;

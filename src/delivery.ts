@@ -89,8 +89,8 @@ const DATED = `SELECT c.key, v.gen, v.seq, v.stamp, c.life, c.gen AS answered_ge
  * next tried (`due`), written before each send leaves, so an object stopped mid-send owes what it owed, dated. A run
  * reviews the keys changed since the follower's last review, until `DELIVERY_RUN_LANES` lanes are owed, and sends the
  * lanes that are due, at most `DELIVERY_RUN_LANES`, side by side: its sends are bounded whatever the backlog, each
- * version is reviewed once per follower, and one unreachable lane holds up no other. A refusal settles the cursor like
- * every answer, and is reported, never retried.
+ * version is reviewed once per follower, and one unreachable lane holds up no other. A refusal settles the cursor and
+ * is reported, never retried.
  */
 export class FactDelivery<Name extends string, Value> {
   private readonly owner: FactOwner;
@@ -306,7 +306,7 @@ export class FactDelivery<Name extends string, Value> {
     const about = `${this.fact.name} ${key} to ${follower.name}`;
     if (delivered.kind === 'unreachable') {
       const failing = known ? `failing for ${Math.round((Date.now() - at) / 1000)} s` : 'failing since before this object started, for a time not known';
-      console.error(`${about} was not answered: ${delivered.reason}; ${failing}; next try at ${new Date(retryAt).toISOString()}`);
+      console.error(`${about} was not taken: ${delivered.reason}; ${failing}; next try at ${new Date(retryAt).toISOString()}`);
       return delivered;
     }
     this.since.delete(id);

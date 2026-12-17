@@ -49,11 +49,11 @@ describe('a fact shape', () => {
     // The release before sends no `pinned`: the shape's default is what the follower holds.
     expect(apply({ ...delivery, value: { title: 'Herons' } }).answer).toEqual({ kind: 'applied', version: { gen: 0, seq: 1 } });
     expect(shelf.get('n1')).toEqual({ value: { title: 'Herons', pinned: false }, version: { gen: 0, seq: 1 } });
-    const refused = apply({ ...delivery, version: { gen: 0, seq: 2 }, value: { name: 'Herons' } }).answer;
-    expect(refused.kind === 'refused' && refused.reason).toContain('delivery of note.title for n1 carries a value that does not decode: title');
+    const unread = apply({ ...delivery, version: { gen: 0, seq: 2 }, value: { name: 'Herons' } }).answer;
+    expect(unread.kind === 'unreadable' && unread.reason).toContain('delivery of note.title for n1 carries a value that does not decode: title');
   });
 
-  it('that answers asynchronously throws inside the follower, so the delivery stays owed rather than refused for good', () => {
+  it('that answers asynchronously throws a TypeError inside the follower and writes nothing', () => {
     const asynchronous: StandardSchemaV1<unknown, Title> = { '~standard': { version: 1, vendor: 'async', validate: (value) => Promise.resolve(handWritten['~standard'].validate(value)) } };
     const { shelf, apply } = shelfOf(defineFact({ name: 'note.title', shape: asynchronous }));
     expect(() => apply({ ...delivery, value: { title: 'Herons' } })).toThrow(TypeError);
@@ -63,7 +63,7 @@ describe('a fact shape', () => {
   it('is never reached by an envelope whose own fields do not decode', () => {
     const { shelf, apply } = shelfOf(defineFact({ name: 'note.title', shape: handWritten }));
     for (const wrong of [{ version: { gen: 0, seq: 1, at: 1 } }, { version: { gen: 0, seq: 1.5 } }, { key: '' }, { life: -1 }, { fact: 3 }]) {
-      expect(apply({ ...delivery, ...wrong, value: { title: 'Herons' } }).answer).toMatchObject({ kind: 'refused' });
+      expect(apply({ ...delivery, ...wrong, value: { title: 'Herons' } }).answer).toMatchObject({ kind: 'unreadable' });
     }
     expect(shelf.get('n1')?.version).toBeNull();
   });

@@ -122,14 +122,14 @@ describe('a followed fact between two real objects', () => {
     expect(await note.storedTitle()).toBe('Herons');
   });
 
-  it('refuses for good, without a throw, a delivery that does not decode, and writes nothing', async () => {
+  it('answers unreadable, without a throw, a delivery that does not decode, and writes nothing', async () => {
     const { key, shelf } = pair();
     await shelf.file(key);
-    expect(await shelf.follow({ fact: 'note.title', key, version: { gen: 0, seq: -1 }, life: 0, value: { title: 'Herons' } })).toMatchObject({ answer: { kind: 'refused' }, written: null });
+    expect(await shelf.follow({ fact: 'note.title', key, version: { gen: 0, seq: -1 }, life: 0, value: { title: 'Herons' } })).toMatchObject({ answer: { kind: 'unreadable' }, written: null });
     const undecoded = await shelf.follow({ fact: 'note.title', key, version: { gen: 0, seq: 1 }, life: 0, value: { name: 'Herons' } });
-    expect(undecoded.answer.kind === 'refused' && undecoded.answer.reason).toContain(`for ${key} carries a value that does not decode`);
-    expect(await shelf.follow({ fact: 'shelf.label', key, version: { gen: 0, seq: 1 }, life: 0, value: { title: 'Herons' } })).toMatchObject({ answer: { kind: 'refused', reason: 'delivery of note.title carries fact shelf.label' } });
-    expect(await shelf.follow(null)).toMatchObject({ answer: { kind: 'refused' } });
+    expect(undecoded.answer.kind === 'unreadable' && undecoded.answer.reason).toContain(`for ${key} carries a value that does not decode`);
+    expect(await shelf.follow({ fact: 'shelf.label', key, version: { gen: 0, seq: 1 }, life: 0, value: { title: 'Herons' } })).toMatchObject({ answer: { kind: 'unreadable', reason: 'delivery of note.title carries fact shelf.label' } });
+    expect(await shelf.follow(null)).toMatchObject({ answer: { kind: 'unreadable' } });
     expect(await shelf.row(key)).toEqual({ title: '', src_gen: null, src_seq: null });
   });
 
