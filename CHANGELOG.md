@@ -4,6 +4,26 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-17
+
+### Changed
+
+- **The README promises what the code does, and no more.** Cato is a monotonic sync engine between Cloudflare Durable
+  Objects. A side effect runs at least once for the latest version, under a key that lets its receiver run it once;
+  versions in between can be skipped. A new section, "What Cato doesn't do", names client sync, several writers,
+  every change, exactly once and broadcast. The API table says a forgotten key is never reused, and that the `write`
+  of `owner.change` numbers the change.
+- **Booking the alarm reads less.** `FactDelivery.nextAt`, which every alarm booking calls, read the cursor of every
+  lane. It now stops at the first lane that is due and answers `now`, never an earlier time. Clearing a backlog of
+  1,024 owed keys took about 2.2 million SQL calls and now takes about 84,000. When and how often the alarm is booked
+  is unchanged.
+
+### Fixed
+
+- **The README example works.** Its shelf never made the row that its first delivery needed, so that delivery was
+  answered `absent` and the shelf never took the title. The first delivery now makes the row, and the note delivers
+  through `FactDelivery` from its alarm, so a send that fails is retried.
+
 ## [0.1.0] - 2026-12-17
 
 The first public release. Cato keeps a fact that lives in more than one place consistent on Cloudflare Durable

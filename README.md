@@ -1,8 +1,8 @@
 # Cato
 
-Cato keeps a fact that lives in more than one place consistent, on Cloudflare Durable Objects. One object owns the
-fact and numbers every change. Every other copy (a row in another object, an R2 object, a call to an outside
-service) follows the owner by that number.
+Cato is a monotonic sync engine between Cloudflare Durable Objects: each copy takes newer versions only, never older
+ones. One object owns a fact and numbers every change; other objects, R2 objects, and outside effects follow it by
+that number.
 
 ## What Cato guarantees
 
@@ -17,13 +17,27 @@ service) follows the owner by that number.
   as the change, so it records what that follower is owed. The owner sends the latest value and settles the cursor
   only on the answer for the version it sent. A follower that fails is retried with backoff and never dropped. A
   follower that was rebuilt asks again and is owed everything.
-- **Side effects run once per version.** Work for an outside service (a build, an email, a webhook) is an effect.
-  It follows the owner's cursor like any other follower and runs under the idempotency key
-  `${fact}:${key}:${gen}.${seq}`. That key is the same for every retry of one version and different for each version.
+- **Side effects run at least once for the latest version.** Work for an outside service (a build, an email, a
+  webhook) is an effect. It follows the owner's cursor like any other follower: it runs for the latest version,
+  skipping changes made while it waited, and is retried until the receiver answers. Every try of one version carries
+  the idempotency key `${fact}:${key}:${gen}.${seq}`, so the work happens once where the receiver de-duplicates on
+  that key.
 
 The cursor plays the part of a transactional outbox, so there is no outbox table to keep. The pure decisions
 (`newer`, `answerDelivery`, `owes`, `settledCursor`, `decideOwned`) are in `src/core.ts` and `src/command.ts`. Model
 checks drive them over every order of sends, losses, restarts, restores and rewinds, until nothing is left owed.
+
+## What Cato doesn't do
+
+- **Client sync.** No browser SDK, no offline mode, no live queries. Cato keeps Durable Objects in sync with each
+  other.
+- **Several writers.** Each value has one owner, and only the owner changes it. Nothing is merged.
+- **Every change.** A copy gets the latest version, so changes made before delivery are skipped. For work that must
+  run for every event, give each event its own key.
+- **Exactly once.** An effect is retried under the same idempotency key until the receiver answers. It runs once only
+  where the receiver de-duplicates on that key.
+- **Broadcast.** The owner keeps a cursor for every copy, so sending one value to thousands of copies is a pub/sub
+  job.
 
 ## API
 
@@ -36,11 +50,12 @@ checks drive them over every order of sends, losses, restarts, restores and rewi
 | `owner.deliver(fact, key, read, { name, send })` | Sends one follower the value `read` returns, if the follower's cursor says it is owed, then settles the cursor on the answer. A `send` that throws is reported as `unreachable`, and the cursor is left owing. |
 | `owner.ask(fact, key, follower)` | A follower asks for the fact again (for example after it was rebuilt). It starts a new life for that follower's cursor and is owed whatever the owner holds. |
 | `owner.started(fact, key, unsent)`, `owner.restored(fact, key, gen)` | Number a change the previous release made but never sent, and a restore. `gen` comes from the restore's authority: `FRESH_KEY_GEN` for a key no follower has held. |
-| `owner.followers`, `owes`, `owedKeys`, `forget`, `version`, `followed` | Read cursors, drop a finished one-time key, and relay a fact you follow as an owner of your own. |
+| `owner.followers`, `owes`, `owedKeys`, `version`, `followed` | Read cursors, and relay a fact you follow as an owner of your own. |
+| `owner.forget(fact, key, followers)` | Drops a one-time key (like an ended sign-in) once no listed follower is owed it. Never reuse it: it is numbered from the start, so followers ignore it and receivers take it as already done. |
 | `defineFollow(fact, { held, write })` | The follower side. `apply(tx, delivered)` decodes the delivery, then writes it only over an older version. It answers `applied`, `held`, `absent` (there is no row for the key) or `refused` (the delivery did not decode), and never throws on input. |
 | `FactDelivery`, `EffectDelivery` | Deliver every owed key to every follower from the object's alarm. Each (key, follower) lane runs on its own, so one unreachable follower holds up no other. A lane allows one send in flight, and retries back off from 2 s to 5 min. |
 | `defineEffect(fact, { name, run })` | An outside effect, delivered as follower `effect:<name>`. `run(envelope, idempotencyKey)` answers `done`, `gone` or `refused`, which all settle the cursor, or throws on an outage, which settles nothing. |
-| `defineCommandFact({ name, shape, refusal, step, settles })`, `owner.change(...)` | A fact the owner changes on a caller's request. `step` decides each command against the value the owner holds. A repeated `commandId` gets the answer that was kept for it. `FactOwner.installCommands(sql)` creates `fact_command`. |
+| `defineCommandFact({ name, shape, refusal, step, settles })`, `owner.change(...)` | A fact the owner changes on a caller's request. `step` decides each command against the value the owner holds. A repeated `commandId` gets the answer that was kept for it. `write` stores the changed value and must number the change its followers take (`owner.touch`); `change` itself numbers nothing. `FactOwner.installCommands(sql)` creates `fact_command`. |
 | `writeFollower(bucket, key, write)` | A follower stored as an R2 object. It writes only over an older version, using a compare-and-set on the ETag. A removal is written as a tombstone body, not a delete. |
 | `FactsManifest` | The type of a deployable's list of the facts it owns and the columns it follows, for tooling. |
 
@@ -61,17 +76,29 @@ or install `@cloudflare/workers-types`.
 
 ## Example
 
-A note object owns its title, and a shelf object keeps a copy in its own row:
+A note object owns its title, and a shelf object keeps a copy in its own row. `Env` is your Worker's, with the shelf
+bound as `SHELF`:
 
 ```ts
 import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
-import { defineFact, defineFollow, FactOwner, type ApplyAnswer } from '@smzd/cato';
+import { defineFact, defineFollow, FactDelivery, FactOwner, type ApplyAnswer } from '@smzd/cato';
 
 const noteTitle = defineFact({ name: 'note.title', shape: z.object({ title: z.string() }) });
 
 export class Note extends DurableObject<Env> {
-  private readonly owner = new FactOwner(this.ctx.storage.sql);
+  private readonly sql = this.ctx.storage.sql;
+  private readonly owner = new FactOwner(this.sql);
+  private readonly delivery = new FactDelivery(noteTitle, {
+    sql: this.sql,
+    keys: () => this.owner.owedKeys(noteTitle, 'shelf'),
+    read: () => this.sql.exec<{ title: string }>('SELECT title FROM note').one(),
+    followers: () => [{ name: 'shelf', send: (envelope) => this.env.SHELF.getByName('shelf').apply(envelope) }],
+    scheduleAlarm: async () => {
+      const at = this.delivery.nextAt(Date.now());
+      if (at !== null) await this.ctx.storage.setAlarm(at);
+    },
+  });
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -79,37 +106,39 @@ export class Note extends DurableObject<Env> {
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY CHECK (id = 1), title TEXT NOT NULL)');
   }
 
-  async retitle(key: string, title: string, shelf: string) {
+  async retitle(key: string, title: string) {
     // The change and its number commit together.
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec('INSERT INTO note (id, title) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title', title);
+      this.sql.exec('INSERT INTO note (id, title) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title', title);
       this.owner.touch(noteTitle, key);
     });
-    // Push the latest value. If this send is lost, the cursor still owes it, and the next deliver sends it again.
-    return this.owner.deliver(noteTitle, key, () => this.ctx.storage.sql.exec<{ title: string }>('SELECT title FROM note').one(), {
-      name: shelf,
-      send: (envelope) => this.env.SHELF.getByName(shelf).apply(envelope),
-    });
+    // Sends the latest title. A send that fails stays owed, and the alarm tries it again with backoff.
+    await this.delivery.deliver();
+  }
+
+  async alarm() {
+    await this.delivery.deliverDue(Date.now());
   }
 }
 
-type ShelfRow = { note_id: string; title: string; src_gen: number | null; src_seq: number | null };
-
 const shelfFollow = defineFollow(noteTitle, {
+  // A note the shelf has not held yet has no version, so its first delivery makes its row.
   held: (sql: SqlStorage, key) => {
-    const row = sql.exec<ShelfRow>('SELECT * FROM shelf WHERE note_id = ?', key).toArray()[0];
-    if (row === undefined) return null;
-    return { row, version: row.src_gen === null || row.src_seq === null ? null : { gen: row.src_gen, seq: row.src_seq } };
+    const row = sql.exec<{ src_gen: number; src_seq: number }>('SELECT src_gen, src_seq FROM shelf WHERE note_id = ?', key).toArray()[0];
+    return { row: key, version: row === undefined ? null : { gen: row.src_gen, seq: row.src_seq } };
   },
-  write: (sql, row, value, version) => {
-    sql.exec('UPDATE shelf SET title = ?, src_gen = ?, src_seq = ? WHERE note_id = ?', value.title, version.gen, version.seq, row.note_id);
+  write: (sql, key, value, version) => {
+    sql.exec(
+      'INSERT INTO shelf (note_id, title, src_gen, src_seq) VALUES (?, ?, ?, ?) ON CONFLICT (note_id) DO UPDATE SET title = excluded.title, src_gen = excluded.src_gen, src_seq = excluded.src_seq',
+      key, value.title, version.gen, version.seq,
+    );
   },
 });
 
 export class Shelf extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS shelf (note_id TEXT PRIMARY KEY, title TEXT NOT NULL, src_gen INTEGER, src_seq INTEGER)');
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS shelf (note_id TEXT PRIMARY KEY, title TEXT NOT NULL, src_gen INTEGER NOT NULL, src_seq INTEGER NOT NULL)');
   }
 
   // Decoded here, where it enters. A late or repeated envelope answers `held` and writes nothing.
@@ -119,9 +148,8 @@ export class Shelf extends DurableObject<Env> {
 }
 ```
 
-Production owners deliver from the object's alarm with `FactDelivery`, so a follower that was unreachable is sent
-the fact again without anyone asking. `tests/fixtures/fact-objects.ts` has a complete owner and follower, including
-commands and restores, and `tests/facts.workers.test.ts` runs them in workerd.
+`tests/fixtures/fact-objects.ts` drives an owner and a follower through commands and restores, and
+`tests/facts.workers.test.ts` runs them in workerd.
 
 ## Requirements
 

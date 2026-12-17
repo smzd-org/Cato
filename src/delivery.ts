@@ -67,12 +67,13 @@ export class FactDelivery<Name extends string, Value> {
     return this.owner.owes(this.fact, key, follower);
   }
 
-  /** When the alarm next sends: the earliest owed lane's retry, or now for one owed and never failed. */
+  /** When the alarm next sends: now while an owed lane is due, else the earliest owed lane's retry. */
   nextAt(now: number): number | null {
     let next: number | null = null;
     for (const lane of this.lanes()) {
       if (!this.owes(lane.key, lane.follower.name)) continue;
       const at = this.retries.get(lane.id)?.at ?? now;
+      if (at <= now) return now;
       if (next === null || at < next) next = at;
     }
     return next;

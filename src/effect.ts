@@ -82,8 +82,8 @@ export class EffectDelivery<Name extends string, Value> {
   }
 
   /**
-   * Drops an answered key's rows, the work it named done; false, writing nothing, while it is owed. A key recorded
-   * again after it is forgotten is new work.
+   * Drops an answered key's rows, the work it named done; false, writing nothing, while it is owed. A forgotten key is
+   * never recorded again: it would be numbered from the start, and its receiver would take it as work already done.
    */
   forget(key: string): boolean {
     return this.owner.forget(this.effect.fact, key, [this.follower]);
