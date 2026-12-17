@@ -1,5 +1,5 @@
 import type { ApplyAnswer, Version } from './core';
-import { FactDelivery, type DeliveredTo, type DeliveryHolder } from './delivery';
+import { FactDelivery, type DeliveredTo, type DeliveryHolder, type ScheduleAlarm } from './delivery';
 import type { Envelope, Fact } from './fact';
 import { FactOwner } from './owner';
 
@@ -46,16 +46,15 @@ export function defineEffect<Name extends string, Value>(fact: Fact<Name, Value>
 export type EffectHolder<Value> = {
   sql: SqlStorage;
   read: (key: string) => Value;
-  /** Sets the object's one alarm at the earliest of its work, `nextAt` among it. */
-  scheduleAlarm: () => Promise<void>;
-  /** Called once a run leaves `key` answered and owed nothing, before the alarm is set again (where `forget` goes). */
+  scheduleAlarm: ScheduleAlarm;
+  /** Called once a run leaves `key` answered and owed nothing, before the alarm is booked again (where `forget` goes). */
   answered?: (key: string) => void;
 };
 
 /**
  * An effect riding its fact's cursors (`effect:<name>`): for each key the owner numbered, the latest version not yet
- * answered is run, keyed by that version. It is the one-follower case of `FactDelivery`, which keeps a retry and a send
- * in flight per key, so an outage on one key holds up no other.
+ * answered is run, keyed by that version. It is the one-follower case of `FactDelivery`, which dates a retry and keeps
+ * a send in flight per key, so an outage on one key holds up no other.
  */
 export class EffectDelivery<Name extends string, Value> {
   private readonly follower: string;
@@ -66,19 +65,15 @@ export class EffectDelivery<Name extends string, Value> {
     this.follower = `effect:${effect.name}`;
     this.owner = new FactOwner(holder.sql);
     const follower = { name: this.follower, send: (envelope: Envelope<Name, Value>) => this.tryOnce(envelope) };
-    const delivering: DeliveryHolder<Name, Value> = {
-      sql: holder.sql, read: holder.read, scheduleAlarm: holder.scheduleAlarm,
-      keys: () => this.owner.owedKeys(effect.fact, this.follower),
-      followers: () => [follower],
-    };
+    const delivering: DeliveryHolder<Name, Value> = { sql: holder.sql, read: holder.read, scheduleAlarm: holder.scheduleAlarm, followers: () => [follower] };
     const { answered } = holder;
     if (answered !== undefined) delivering.answered = (key) => answered(key);
     this.delivery = new FactDelivery(effect.fact, delivering);
   }
 
-  /** True while a key's latest version has not been answered for. */
+  /** True while the delivery has a run to come. */
   owes(): boolean {
-    return this.owner.owedKeys(this.effect.fact, this.follower).length > 0;
+    return this.delivery.nextAt(Date.now()) !== null;
   }
 
   /**
@@ -100,7 +95,7 @@ export class EffectDelivery<Name extends string, Value> {
 
   /**
    * Runs what is owed now, each key again for a version numbered during its send; a call during a key's send shares
-   * it. The alarm is set again as each key's run ends.
+   * it. Books the alarm before the tries leave and after they end; a call that tries nothing books nothing.
    */
   deliver(): Promise<DeliveredTo> {
     return this.delivery.deliver();

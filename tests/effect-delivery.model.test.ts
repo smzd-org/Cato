@@ -8,8 +8,8 @@
  * Promises:
  *   converge: from every reachable state, with no more failures, the alarm's runs come to rest with every recorded key
  *     answered, nothing owed, and no row left of an answered key;
- *   independent: a key owed with no send in flight and no outage since its last answer is due now, whatever another
- *     key's outages;
+ *   independent: a key owed with no send in flight and no outage since its last answer (a send a stop cut off counts
+ *     as one) is due now, whatever another key's outages;
  *   kept: a key recorded and not yet answered is owed: it is never forgotten unanswered;
  *   refused once: no key is sent a version again after its refusal of that version was heard.
  * Mutants are made by editing the production source and rerunning this file.
@@ -62,6 +62,7 @@ class World {
 
   constructor() {
     FactOwner.install(this.sql);
+    FactOwner.installDeliveryIndex(this.sql);
     this.delivery = this.start();
   }
 
@@ -101,6 +102,8 @@ class World {
       case 'arrive': this.arrive(event.index, event.outcome); break;
       case 'forget': this.delivery.forget(event.key); break;
       case 'stop':
+        // A send the stop cut off goes unheard, as an outage: its lane waits for the retry dated before it left.
+        for (const send of this.sends) if (send.instance === this.instance && isKey(send.key)) this.failed[send.key] = true;
         this.instance += 1;
         this.delivery = this.start();
         break;

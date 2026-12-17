@@ -1,6 +1,6 @@
-import { z } from 'zod';
 import { newer, nextVersion, type Cursor, type Version } from './core';
 import type { Fact } from './fact';
+import type { StandardSchemaV1 } from './standard-schema';
 
 /**
  * A command on a stored fact, decided with no I/O: the owner reads what it holds, calls `decideCommand`, and writes
@@ -29,17 +29,16 @@ export type OwnedAnswer<R extends Refusal> = { kind: 'applied'; changed: boolean
 
 /**
  * A fact an owner object changes by command (`FactOwner.change`): its value's shape, its step, and the shape of its
- * refusals, from which the answers it keeps for a repeated command are read back.
+ * refusals (any Standard Schema v1 validator), by which the answers it keeps for a repeated command are read back.
  */
 export type OwnedCommandFact<Name extends string, Value, Command, R extends Refusal> = Fact<Name, Value> & CommandFact<Value, Command, R> & {
-  answer: z.ZodType<OwnedAnswer<R>>;
+  refusal: StandardSchemaV1<unknown, R>;
 };
 
 export function defineCommandFact<const Name extends string, Value, Command, R extends Refusal>(
-  fact: Fact<Name, Value> & CommandFact<Value, Command, R> & { refusal: z.ZodType<R> },
+  fact: OwnedCommandFact<Name, Value, Command, R>,
 ): OwnedCommandFact<Name, Value, Command, R> {
-  const answer = z.union([z.object({ kind: z.literal('applied'), changed: z.boolean() }), fact.refusal]);
-  return { name: fact.name, shape: fact.shape, step: fact.step, settles: fact.settles, answer };
+  return fact;
 }
 
 /**

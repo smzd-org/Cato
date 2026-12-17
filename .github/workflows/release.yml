@@ -1,5 +1,6 @@
-# Releases Cato to npm when a tag v<version> is pushed. npm trusts this workflow by name (trusted publishing,
-# configured on npmjs.com for smzd-org/Cato and release.yml), so no npm token exists anywhere.
+# Stages Cato on npm when a tag v<version> is pushed. npm trusts this workflow by name (trusted publishing,
+# configured on npmjs.com for smzd-org/Cato and release.yml) to stage only, so no npm token exists anywhere and a
+# staged version reaches no one until a maintainer approves it on npmjs.com with 2FA.
 # Written in samizdat.app packages/cato and copied here by scripts/publish-cato.mjs, which also makes the tag and
 # commits package-lock.json: both jobs install exactly that tree.
 name: Release
@@ -39,7 +40,7 @@ jobs:
       - run: npm test
 
   # The only job that can publish. It fetches the pinned npm and the locked tree, and runs no dependency's install
-  # script even if allowScripts someday allows one; npm publish then runs Cato's own prepack, which builds dist/.
+  # script even if allowScripts someday allows one; npm stage publish then runs Cato's own prepack, which builds dist/.
   # npm 11 (the runner's own) links no bin of a package whose install script it skipped, so prepack would lack esbuild.
   publish:
     needs: checks
@@ -59,13 +60,15 @@ jobs:
       - run: npm install --global npm@12.2.3
       - run: npm ci --ignore-scripts
 
-      # A version npm already has was published earlier, by this workflow or by hand: a rerun of a finished release
-      # publishes nothing. --provenance turns a run that cannot attest its source into a failure, not an unsigned release.
-      - name: Publish
+      # A version npm already has was approved earlier: a rerun of a finished release stages nothing. npm refuses to
+      # stage a version that is already staged, so a rerun before approval fails without staging it twice.
+      # --provenance turns a run that cannot attest its source into a failure, not an unsigned release.
+      - name: Stage
         run: |
           spec="$(node -p "require('./package.json').name")@$(node -p "require('./package.json').version")"
           if [ "$(npm view "$spec" version 2>/dev/null)" = "${spec##*@}" ]; then
-            echo "$spec is already on npm; nothing to publish."
+            echo "$spec is already on npm; nothing to stage."
             exit 0
           fi
-          npm publish --provenance
+          npm stage publish --provenance
+          echo "::notice::$spec is staged. Approve it at https://www.npmjs.com/package/${spec%@*} with 2FA to publish it."

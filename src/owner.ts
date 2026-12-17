@@ -1,6 +1,7 @@
 import { COMMAND_KEPT_MS, decideOwned, type OwnedAnswer, type OwnedCommandFact, type Refusal } from './command';
 import { FIRST_CURSOR, ZERO_VERSION, asked, newer, nextVersion, owes, restoredVersion, settledCursor, startedVersion, type ApplyAnswer, type Cursor, type Restored, type Version } from './core';
 import type { Envelope, Fact } from './fact';
+import { validateNow } from './standard-schema';
 
 /**
  * The owner's tables, written in the same transaction as each change: `FactOwner.install` runs them, and an object
@@ -17,6 +18,45 @@ CREATE TABLE IF NOT EXISTS fact_cursor (fact TEXT NOT NULL, key TEXT NOT NULL, f
  * without it.
  */
 const FACT_COMMAND_TABLE = 'CREATE TABLE IF NOT EXISTS fact_command (fact TEXT NOT NULL, key TEXT NOT NULL, command_id TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (fact, key, command_id))';
+
+/** The columns of the owed-lane index, each `INTEGER`, null until written. */
+const DELIVERY_INDEX_COLUMNS = ([['fact_version', 'stamp'], ['fact_cursor', 'stamp'], ['fact_cursor', 'due']] as const)
+  .map(([table, column]) => ({ table, column, alter: `ALTER TABLE ${table} ADD COLUMN ${column} INTEGER` }));
+
+/**
+ * The owed-lane index `FactDelivery` reads, for a schema step written as statements: its columns, one `ALTER TABLE`
+ * each (a step that may run again lets one fail when the column is there), then `FACT_DELIVERY_INDEX_OBJECTS`.
+ * `FactOwner.installDeliveryIndex` lays the same.
+ */
+export const FACT_DELIVERY_INDEX_COLUMNS = DELIVERY_INDEX_COLUMNS.map(({ alter }) => alter);
+
+/**
+ * The rest of the owed-lane index, safe to run again. `fact_version.stamp` orders a fact's changes in this object:
+ * every write of a version takes one more than the fact's highest, by trigger, so a release that knows nothing of it
+ * stamps too. An ask (a cursor's new life) makes its lane due now the same way. After the triggers, so no later
+ * write is missed, versions written before are stamped above every stamp (a run cut short may leave writes stamped by
+ * trigger), and lanes asked for and not answered are due now; then the indexes, the partial `fact_cursor_due` last:
+ * `hasDeliveryIndex` reads it alone as proof that everything before it is laid.
+ */
+export const FACT_DELIVERY_INDEX_OBJECTS = `
+CREATE TRIGGER IF NOT EXISTS fact_version_stamped AFTER INSERT ON fact_version BEGIN UPDATE fact_version SET stamp = (SELECT coalesce(max(stamp), 0) + 1 FROM fact_version WHERE fact = NEW.fact) WHERE fact = NEW.fact AND key = NEW.key; END;
+CREATE TRIGGER IF NOT EXISTS fact_version_restamped AFTER UPDATE OF gen, seq ON fact_version BEGIN UPDATE fact_version SET stamp = (SELECT coalesce(max(stamp), 0) + 1 FROM fact_version WHERE fact = NEW.fact) WHERE fact = NEW.fact AND key = NEW.key; END;
+CREATE TRIGGER IF NOT EXISTS fact_cursor_asked AFTER INSERT ON fact_cursor WHEN NEW.life > 0 BEGIN UPDATE fact_cursor SET due = 0 WHERE fact = NEW.fact AND key = NEW.key AND follower = NEW.follower; END;
+CREATE TRIGGER IF NOT EXISTS fact_cursor_reasked AFTER UPDATE OF life ON fact_cursor WHEN NEW.life <> OLD.life BEGIN UPDATE fact_cursor SET due = 0 WHERE fact = NEW.fact AND key = NEW.key AND follower = NEW.follower; END;
+UPDATE fact_version SET stamp = rowid + (SELECT coalesce(max(stamp), 0) FROM fact_version) WHERE stamp IS NULL;
+UPDATE fact_cursor SET due = 0 WHERE due IS NULL AND life > 0 AND gen IS NULL;
+CREATE INDEX IF NOT EXISTS fact_version_stamp ON fact_version (fact, stamp);
+CREATE INDEX IF NOT EXISTS fact_cursor_stamp ON fact_cursor (fact, follower, stamp);
+CREATE INDEX IF NOT EXISTS fact_cursor_due ON fact_cursor (fact, follower, due) WHERE due IS NOT NULL;
+`;
+
+/**
+ * True once the owed-lane index is laid. Every runner lays it in order and a run cut short leaves a prefix, so the
+ * object laid last proves the rest.
+ */
+export function hasDeliveryIndex(sql: SqlStorage): boolean {
+  return sql.exec("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'fact_cursor_due'").toArray().length > 0;
+}
 
 /** The tables `FactOwner.install` lays, by name: an owner's manifest lists them for its facts. */
 export const FACT_OWNER_TABLE_NAMES = ['fact_version', 'fact_cursor'] as const;
@@ -39,7 +79,8 @@ export type Delivered = ApplyAnswer | { kind: 'current' } | { kind: 'unreachable
 
 type CursorRow = { life: number; gen: number | null; seq: number | null };
 
-function cursorOf(row: CursorRow): Cursor {
+/** A cursor as its row reads. */
+export function cursorOf(row: CursorRow): Cursor {
   return { life: row.life, answered: row.gen === null || row.seq === null ? null : { gen: row.gen, seq: row.seq } };
 }
 
@@ -50,9 +91,22 @@ function cursorOf(row: CursorRow): Cursor {
 export class FactOwner {
   constructor(private readonly sql: SqlStorage) {}
 
-  /** Writes the owner's tables; run with the object's other schema steps. */
+  /** Writes the owner's tables, exactly as 0.1 did: shipped schema steps run it. */
   static install(sql: SqlStorage): void {
     sql.exec(FACT_OWNER_TABLES);
+  }
+
+  /**
+   * Adds the owed-lane index `FactDelivery` reads to the tables `install` laid: run it as a new schema step of its own,
+   * or at every start in an object that migrates at every start (one read once laid). Each part is laid only where
+   * missing, so a run cut short is finished by the next.
+   */
+  static installDeliveryIndex(sql: SqlStorage): void {
+    if (hasDeliveryIndex(sql)) return;
+    for (const { table, column, alter } of DELIVERY_INDEX_COLUMNS) {
+      if (sql.exec('SELECT 1 FROM pragma_table_info(?) WHERE name = ?', table, column).toArray().length === 0) sql.exec(alter);
+    }
+    sql.exec(FACT_DELIVERY_INDEX_OBJECTS);
   }
 
   /** Writes the kept answers' table, for an owner whose facts change by command; run with its other schema steps. */
@@ -138,9 +192,10 @@ export class FactOwner {
   /** Every follower of the key, whether it is owed the current version, and what it last answered for in its life. */
   followers(fact: Fact<string, unknown>, key: string): { follower: string; owed: boolean; answered: Version | null }[] {
     const current = this.version(fact, key);
-    return this.sql.exec<CursorRow & { follower: string }>('SELECT follower, life, gen, seq FROM fact_cursor WHERE fact = ? AND key = ? ORDER BY follower', fact.name, key).toArray()
+    // A delivery's review writes a row for a lane never answered or asked: the same cursor as no row, so not listed.
+    return this.sql.exec<CursorRow & { follower: string }>('SELECT follower, life, gen, seq FROM fact_cursor WHERE fact = ? AND key = ? AND (life > 0 OR gen IS NOT NULL) ORDER BY follower', fact.name, key).toArray()
       .map((row) => {
-        const cursor = { life: row.life, answered: row.gen === null || row.seq === null ? null : { gen: row.gen, seq: row.seq } };
+        const cursor = cursorOf(row);
         return { follower: row.follower, owed: owes(cursor, current), answered: cursor.answered };
       });
   }
@@ -148,18 +203,6 @@ export class FactOwner {
   /** True while `follower` is owed a version it has not answered for. */
   owes(fact: Fact<string, unknown>, key: string, follower: string): boolean {
     return owes(this.cursor(fact, key, follower), this.version(fact, key));
-  }
-
-  /**
-   * The keys the owner numbered that `follower` is owed, the first numbered first. A key only asked for, which the
-   * owner never numbered, is the business of a holder that names its key.
-   */
-  owedKeys(fact: Fact<string, unknown>, follower: string): string[] {
-    const cursors = new Map(this.sql.exec<CursorRow & { key: string }>('SELECT key, life, gen, seq FROM fact_cursor WHERE fact = ? AND follower = ?', fact.name, follower)
-      .toArray().map((row) => [row.key, cursorOf(row)]));
-    return this.sql.exec<Version & { key: string }>('SELECT key, gen, seq FROM fact_version WHERE fact = ? ORDER BY rowid', fact.name).toArray()
-      .filter(({ key, gen, seq }) => owes(cursors.get(key) ?? FIRST_CURSOR, { gen, seq }))
-      .map(({ key }) => key);
   }
 
   /**
@@ -194,13 +237,16 @@ export class FactOwner {
     return answer;
   }
 
-  private keptAnswer<R extends Refusal>(fact: Pick<OwnedCommandFact<string, unknown, unknown, R>, 'name' | 'answer'>, key: string, commandId: string): OwnedAnswer<R> | null {
+  private keptAnswer<R extends Refusal>(fact: Pick<OwnedCommandFact<string, unknown, unknown, R>, 'name' | 'refusal'>, key: string, commandId: string): OwnedAnswer<R> | null {
     const row = this.sql.exec<{ answer: string }>('SELECT answer FROM fact_command WHERE fact = ? AND key = ? AND command_id = ?', fact.name, key, commandId).toArray()[0];
     if (row === undefined) return null;
     // Only this class writes the column, by JSON.stringify; an answer of an older shape fails the schema and is decided again.
     const stored: unknown = JSON.parse(row.answer);
-    const answer = fact.answer.safeParse(stored);
-    return answer.success ? answer.data : null;
+    if (typeof stored === 'object' && stored !== null && 'kind' in stored && stored.kind === 'applied') {
+      return 'changed' in stored && typeof stored.changed === 'boolean' ? { kind: 'applied', changed: stored.changed } : null;
+    }
+    const refusal = validateNow(fact.name, fact.refusal, stored);
+    return refusal.kind === 'valid' ? refusal.value : null;
   }
 
   private cursor(fact: Fact<string, unknown>, key: string, follower: string): Cursor {

@@ -4,6 +4,49 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-17
+
+### Changed
+
+- **Any Standard Schema validator.** Fact shapes and command refusals take any
+  [Standard Schema](https://standardschema.dev) v1 validator (zod 3.25 or 4, Valibot, ArkType), and zod is no longer
+  a peer dependency. Cato checks its envelope's own fields (fact, key, version, life) by hand, once, where a delivery
+  enters. The fact `defineFact` returns keeps its shape's own type, so code that uses `fact.shape` as its library's
+  schema keeps working.
+- **A shape must answer synchronously.** A follower applies inside its transaction, so a shape whose validation
+  returns a Promise throws a `TypeError`. The owner sees an outage and the delivery stays owed until the shape is fixed;
+  it is never refused for good.
+- **Delivery cost does not grow with the backlog.** A delivery reads an owed-lane index, so a run sends at most
+  `DELIVERY_RUN_LANES` lanes per follower, each change is reviewed once per follower, and `nextAt` is one indexed read
+  per follower. Clearing 10,000 owed keys took 3.6 million SQL calls reading 311 million rows, and now takes about
+  92,000 calls reading 71,000 rows. The first run after the upgrade reviews every key the tables hold, once: about
+  10,000 calls for 10,000 keys.
+  A lane's next try is stored, so a restart keeps it (backoff itself starts again from 2 s).
+- **When `scheduleAlarm` runs.** A delivery calls it only around its own sends: once before they leave, and none
+  leaves until it resolves, and once after they end. A call that sends nothing does not book, in the alarm's run too:
+  the object's `alarm()` books its own next run, `nextAt` among it.
+
+### Added
+
+- **`FactOwner.installDeliveryIndex(sql)`**, with `FACT_DELIVERY_INDEX_COLUMNS` and `FACT_DELIVERY_INDEX_OBJECTS`
+  for a step written as SQL. It adds columns, triggers and indexes to the tables `install` laid, and is safe to run
+  again. Run it as a new schema step, or at every start. A delivery over tables without it throws, naming it.
+  `FactOwner.install` and `FACT_OWNER_TABLES` are unchanged. A release of 0.1 still reads and writes the upgraded
+  tables: its changes and asks are indexed by trigger. A key it numbered and answered is reviewed again and found
+  current, and takes no place in a run from a key that is owed.
+
+### Removed
+
+- **`DeliveryHolder.keys`.** A delivery finds owed keys itself. A holder that leaves keys out passes
+  `delivers(key)`, which answers for the key as it is now: a key it starts to deliver is found when it changes again
+  or is asked for.
+- **`FactOwner.owedKeys`.** It read every version and cursor of a fact, the cost this release removes. Use
+  `owner.owes(fact, key, follower)` for one lane, or a `FactDelivery` to find them all.
+- **`FactVersionSchema`.** It was a zod schema. Write your own if a contract of yours carries a version; it is
+  `{ gen, seq }`, whole numbers from 0, and nothing else.
+- **`OwnedCommandFact.answer`.** A command fact now carries its `refusal` schema, and the owner reads a kept answer
+  with it.
+
 ## [0.1.1] - 2026-12-17
 
 ### Changed

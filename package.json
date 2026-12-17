@@ -1,6 +1,6 @@
 {
   "name": "@smzd/cato",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Sync engine between Cloudflare Durable Objects",
   "license": "Apache-2.0",
   "repository": {
@@ -44,8 +44,7 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
-    "@cloudflare/workers-types": "^4.0.0",
-    "zod": "^3.25.76"
+    "@cloudflare/workers-types": "^4.0.0"
   },
   "peerDependenciesMeta": {
     "@cloudflare/workers-types": {
