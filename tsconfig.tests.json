@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["ES2023"],
+    "rootDir": ".",
+    "declaration": false,
+    "declarationMap": false,
+    "types": ["@cloudflare/workers-types/2023-07-01", "@cloudflare/vitest-pool-workers/types", "node"]
+  },
+  "include": ["src/**/*", "tests/**/*"]
+}

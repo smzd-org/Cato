@@ -1,0 +1,71 @@
+# Releases Cato to npm when a tag v<version> is pushed. npm trusts this workflow by name (trusted publishing,
+# configured on npmjs.com for smzd-org/Cato and release.yml), so no npm token exists anywhere.
+# Written in samizdat.app packages/cato and copied here by scripts/publish-cato.mjs, which also makes the tag and
+# commits package-lock.json: both jobs install exactly that tree.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # The npm an outside developer gets, so its install-script policy is the one the release is tested under.
+      - run: npm install --global npm@12.2.3
+
+      - name: Check the tag names package.json's version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version. Tag the commit v$version."
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  # The only job that can publish. It fetches the pinned npm and the locked tree, and runs no dependency's install
+  # script even if allowScripts someday allows one; npm publish then runs Cato's own prepack, which builds dist/.
+  # npm 11 (the runner's own) links no bin of a package whose install script it skipped, so prepack would lack esbuild.
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm exchanges this job's OIDC token for a one-time publish token
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - run: npm install --global npm@12.2.3
+      - run: npm ci --ignore-scripts
+
+      # A version npm already has was published earlier, by this workflow or by hand: a rerun of a finished release
+      # publishes nothing. --provenance turns a run that cannot attest its source into a failure, not an unsigned release.
+      - name: Publish
+        run: |
+          spec="$(node -p "require('./package.json').name")@$(node -p "require('./package.json').version")"
+          if [ "$(npm view "$spec" version 2>/dev/null)" = "${spec##*@}" ]; then
+            echo "$spec is already on npm; nothing to publish."
+            exit 0
+          fi
+          npm publish --provenance

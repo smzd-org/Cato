@@ -1,0 +1,166 @@
+# Cato
+
+Cato keeps a fact that lives in more than one place consistent, on Cloudflare Durable Objects. One object owns the
+fact and numbers every change. Every other copy (a row in another object, an R2 object, a call to an outside
+service) follows the owner by that number.
+
+## What Cato guarantees
+
+- **One owner numbers each change.** A fact has exactly one owner: the object that alone changes it. The owner gives
+  every change a version `{ gen, seq }`. `seq` goes up once per owner transaction that changes the fact. `gen` goes up
+  only when the owner is restored or rebuilt, so followers accept the restored state. Versions compare on `gen`
+  first. No clock goes into a version, because clocks repeat and step back.
+- **A copy takes a newer number only.** A follower stores the owner's version next to the value. It writes a
+  delivery only when that version is newer than the one it holds. A late send, a repeated send or a reordered send
+  cannot roll it back. A delivery that does not decode is refused and never written.
+- **Delivery by push, never by poll.** The owner keeps a cursor for each follower, written in the same transaction
+  as the change, so it records what that follower is owed. The owner sends the latest value and settles the cursor
+  only on the answer for the version it sent. A follower that fails is retried with backoff and never dropped. A
+  follower that was rebuilt asks again and is owed everything.
+- **Side effects run once per version.** Work for an outside service (a build, an email, a webhook) is an effect.
+  It follows the owner's cursor like any other follower and runs under the idempotency key
+  `${fact}:${key}:${gen}.${seq}`. That key is the same for every retry of one version and different for each version.
+
+The cursor plays the part of a transactional outbox, so there is no outbox table to keep. The pure decisions
+(`newer`, `answerDelivery`, `owes`, `settledCursor`, `decideOwned`) are in `src/core.ts` and `src/command.ts`. Model
+checks drive them over every order of sends, losses, restarts, restores and rewinds, until nothing is left owed.
+
+## API
+
+| Export | What it does |
+| --- | --- |
+| `defineFact({ name, shape })` | Names a fact and gives the zod schema that every delivered value is decoded with. |
+| `FactOwner.install(sql)` | Creates the owner's tables `fact_version` and `fact_cursor`. Run it with the object's schema steps. `FACT_OWNER_TABLES` holds the same DDL as a string. |
+| `new FactOwner(sql)` | The owner side. Call its methods inside the object's synchronous transaction. |
+| `owner.touch(fact, key)` | Numbers a change. Call it in the same transaction that changed what the fact reads. |
+| `owner.deliver(fact, key, read, { name, send })` | Sends one follower the value `read` returns, if the follower's cursor says it is owed, then settles the cursor on the answer. A `send` that throws is reported as `unreachable`, and the cursor is left owing. |
+| `owner.ask(fact, key, follower)` | A follower asks for the fact again (for example after it was rebuilt). It starts a new life for that follower's cursor and is owed whatever the owner holds. |
+| `owner.started(fact, key, unsent)`, `owner.restored(fact, key, gen)` | Number a change the previous release made but never sent, and a restore. `gen` comes from the restore's authority: `FRESH_KEY_GEN` for a key no follower has held. |
+| `owner.followers`, `owes`, `owedKeys`, `forget`, `version`, `followed` | Read cursors, drop a finished one-time key, and relay a fact you follow as an owner of your own. |
+| `defineFollow(fact, { held, write })` | The follower side. `apply(tx, delivered)` decodes the delivery, then writes it only over an older version. It answers `applied`, `held`, `absent` (there is no row for the key) or `refused` (the delivery did not decode), and never throws on input. |
+| `FactDelivery`, `EffectDelivery` | Deliver every owed key to every follower from the object's alarm. Each (key, follower) lane runs on its own, so one unreachable follower holds up no other. A lane allows one send in flight, and retries back off from 2 s to 5 min. |
+| `defineEffect(fact, { name, run })` | An outside effect, delivered as follower `effect:<name>`. `run(envelope, idempotencyKey)` answers `done`, `gone` or `refused`, which all settle the cursor, or throws on an outage, which settles nothing. |
+| `defineCommandFact({ name, shape, refusal, step, settles })`, `owner.change(...)` | A fact the owner changes on a caller's request. `step` decides each command against the value the owner holds. A repeated `commandId` gets the answer that was kept for it. `FactOwner.installCommands(sql)` creates `fact_command`. |
+| `writeFollower(bucket, key, write)` | A follower stored as an R2 object. It writes only over an older version, using a compare-and-set on the ETag. A removal is written as a tombstone body, not a delete. |
+| `FactsManifest` | The type of a deployable's list of the facts it owns and the columns it follows, for tooling. |
+
+The subpaths `@smzd/cato/core`, `@smzd/cato/fact` and `@smzd/cato/command` hold no I/O and need no Workers types, so
+they also load in Node: the pure decisions for model checks, and the fact shapes for contracts built outside Workers.
+
+## Install
+
+```sh
+npm install @smzd/cato
+```
+
+Fact shapes are zod 3 schemas, and Cato uses your Worker's own zod: it is a peer dependency (3.25.76 or a later
+zod 3), which npm installs when your Worker has no zod yet. The package ships ES modules with type declarations,
+built from this repository's TypeScript source. Its declarations name Workers types such as `SqlStorage` and
+`R2Bucket`, which your project provides: a Worker made with `npm create cloudflare` has them from `wrangler types`,
+or install `@cloudflare/workers-types`.
+
+## Example
+
+A note object owns its title, and a shelf object keeps a copy in its own row:
+
+```ts
+import { DurableObject } from 'cloudflare:workers';
+import { z } from 'zod';
+import { defineFact, defineFollow, FactOwner, type ApplyAnswer } from '@smzd/cato';
+
+const noteTitle = defineFact({ name: 'note.title', shape: z.object({ title: z.string() }) });
+
+export class Note extends DurableObject<Env> {
+  private readonly owner = new FactOwner(this.ctx.storage.sql);
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    FactOwner.install(ctx.storage.sql);
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY CHECK (id = 1), title TEXT NOT NULL)');
+  }
+
+  async retitle(key: string, title: string, shelf: string) {
+    // The change and its number commit together.
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec('INSERT INTO note (id, title) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title', title);
+      this.owner.touch(noteTitle, key);
+    });
+    // Push the latest value. If this send is lost, the cursor still owes it, and the next deliver sends it again.
+    return this.owner.deliver(noteTitle, key, () => this.ctx.storage.sql.exec<{ title: string }>('SELECT title FROM note').one(), {
+      name: shelf,
+      send: (envelope) => this.env.SHELF.getByName(shelf).apply(envelope),
+    });
+  }
+}
+
+type ShelfRow = { note_id: string; title: string; src_gen: number | null; src_seq: number | null };
+
+const shelfFollow = defineFollow(noteTitle, {
+  held: (sql: SqlStorage, key) => {
+    const row = sql.exec<ShelfRow>('SELECT * FROM shelf WHERE note_id = ?', key).toArray()[0];
+    if (row === undefined) return null;
+    return { row, version: row.src_gen === null || row.src_seq === null ? null : { gen: row.src_gen, seq: row.src_seq } };
+  },
+  write: (sql, row, value, version) => {
+    sql.exec('UPDATE shelf SET title = ?, src_gen = ?, src_seq = ? WHERE note_id = ?', value.title, version.gen, version.seq, row.note_id);
+  },
+});
+
+export class Shelf extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS shelf (note_id TEXT PRIMARY KEY, title TEXT NOT NULL, src_gen INTEGER, src_seq INTEGER)');
+  }
+
+  // Decoded here, where it enters. A late or repeated envelope answers `held` and writes nothing.
+  apply(delivered: unknown): ApplyAnswer {
+    return this.ctx.storage.transactionSync(() => shelfFollow.apply(this.ctx.storage.sql, delivered).answer);
+  }
+}
+```
+
+Production owners deliver from the object's alarm with `FactDelivery`, so a follower that was unreachable is sent
+the fact again without anyone asking. `tests/fixtures/fact-objects.ts` has a complete owner and follower, including
+commands and restores, and `tests/facts.workers.test.ts` runs them in workerd.
+
+## Requirements
+
+- Cloudflare Workers with SQLite-backed Durable Objects (`SqlStorage`, `transactionSync`). `writeFollower` also needs
+  R2. Cato itself needs no compatibility flag; its workerd tests run at compatibility date `2024-12-01` with
+  `nodejs_compat`.
+- Workers types from `wrangler types` or `@cloudflare/workers-types` 4 (Cato's own checks use `4.20260601.1`).
+- `zod` 3 (tested with `3.25.76`).
+- To work on Cato: Node 22.16 or newer (tested on Node 24), whose `node:sqlite` the model checks run on.
+
+## Checks
+
+In a clone of this repository:
+
+```sh
+npm ci
+npm run typecheck
+npm test
+npm run build
+```
+
+`npm ci` installs exactly the tree in `package-lock.json`, the one each release is tested and published with.
+
+`npm test` runs the model checks (`tests/*.model.test.ts`) in Node and the workerd tests
+(`vitest.workers.config.ts`) in a local workerd. `npm run build` writes the npm package's `dist/` (it also runs
+before every `npm pack` and `npm publish`); `dist/` is never committed.
+
+Installing runs no dependency's install script. The two in Cato's dev tree, esbuild's and workerd's, only fetch
+the platform binary when npm did not install it as an optional dependency, which npm does by default, so
+`allowScripts` in `package.json` denies both and npm 12 has nothing to ask about.
+
+## Changes
+
+`CHANGELOG.md` lists what each release changed.
+
+## Releases
+
+Pushing a tag `v<version>` that matches `package.json` runs `.github/workflows/release.yml`. Its `checks` job
+installs the locked tree, typechecks and tests with npm 12. Only then does its `publish` job, the one job allowed to
+publish, install the same tree without running any install script and publish to npm through
+[trusted publishing](https://docs.npmjs.com/trusted-publishers) with provenance. No npm token is involved; npm
+trusts that workflow in this repository. A version npm already has is not published again.

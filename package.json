@@ -1,0 +1,71 @@
+{
+  "name": "@smzd/cato",
+  "version": "0.1.0",
+  "description": "Strict monotonic sync engine for Cloudflare Durable Objects",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smzd-org/Cato.git"
+  },
+  "homepage": "https://github.com/smzd-org/Cato#readme",
+  "bugs": {
+    "url": "https://github.com/smzd-org/Cato/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./command": {
+      "types": "./dist/command.d.ts",
+      "default": "./dist/command.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "default": "./dist/core.js"
+    },
+    "./fact": {
+      "types": "./dist/fact.d.ts",
+      "default": "./dist/fact.js"
+    }
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tests.json",
+    "test": "vitest run tests --exclude 'tests/*.workers.test.ts' && vitest run --config vitest.workers.config.ts",
+    "test:workers": "vitest run --config vitest.workers.config.ts",
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && esbuild src/index.ts src/command.ts src/core.ts src/fact.ts --bundle --splitting --packages=external --format=esm --platform=neutral --target=es2022 --outdir=dist && tsc -p tsconfig.json --emitDeclarationOnly --declarationMap false",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": "^4.0.0",
+    "zod": "^3.25.76"
+  },
+  "peerDependenciesMeta": {
+    "@cloudflare/workers-types": {
+      "optional": true
+    }
+  },
+  "allowScripts": {
+    "esbuild": false,
+    "workerd": false
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "0.19.1",
+    "@cloudflare/workers-types": "4.20260601.1",
+    "@types/node": "24.12.3",
+    "esbuild": "0.28.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.7",
+    "zod": "3.25.76"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
