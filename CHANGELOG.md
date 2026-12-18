@@ -4,6 +4,14 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-18
+
+### Changed
+
+- The README is rewritten around what Cato is for, with examples for a follower Durable Object, an R2 copy and a
+  webhook, a comparison with direct RPC, Queues and a hand-rolled outbox, and the local checks and release workflow.
+- The package's description is "Cross-object state engine for Cloudflare Durable Objects", and it gains npm keywords.
+
 ## [0.4.0] - 2026-12-18
 
 ### Fixed

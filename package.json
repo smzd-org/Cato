@@ -1,7 +1,19 @@
 {
   "name": "@smzd/cato",
-  "version": "0.4.0",
-  "description": "Monotonic sync engine for Cloudflare Durable Objects",
+  "version": "0.4.1",
+  "description": "Cross-object state engine for Cloudflare Durable Objects",
+  "keywords": [
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "sqlite",
+    "r2",
+    "replication",
+    "outbox",
+    "idempotency",
+    "webhooks",
+    "standard-schema"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

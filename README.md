@@ -1,36 +1,68 @@
-# Cato — Monotonic sync engine for Cloudflare Durable Objects
+# Cato - Cross-object state engine for Cloudflare Durable Objects
 
-One owner. Versioned facts. Copies that never go backwards.
+Keep follower Durable Objects, R2 snapshots, and external webhooks in sync directly on DO SQLite, without queues, an outbox table, or wall-clock ordering.
+
+`Monotonic` · `Single-owner` · `0 dependencies` · `Standard Schema v1` · `Model-checked` · `Apache-2.0`
 
 ## The problem
 
-A Durable Object keeping a copy of another's data must catch up when the owner changes. A send after the write is lost
-if the owner is evicted or the copy's Worker is down, leaving the copy stale with nothing to say so. If you retry, an
-older send can land after a newer one and roll the copy back. When Workers deploy one after another, a copy on the
-older release may refuse a newer shape and stay stale.
+Once a Cloudflare Workers application grows past one Durable Object, the same state lives in more than one place: a document object and a workspace index, a user object and an R2 snapshot, or an order object and an external webhook.
 
-One object owns a fact, numbers every change, and retries what each follower is owed. Other Durable Objects, R2 objects,
-and outside effects follow it by that number, and copies take newer versions only.
+A plain RPC after a write disappears if the owner is evicted or the receiver is down, leaving copies silently stale. Retrying on your own risks out-of-order deliveries that roll a copy backwards. Rolling out a schema change across Workers can leave an older follower unable to decode incoming updates.
 
-## Example
+Cato gives each fact one owner, numbers every change atomically inside the owner's SQLite transaction, and pushes the latest version to each follower on an independent retry lane. Copies accept strictly newer versions, and external side effects run under a deterministic version idempotency key.
 
-A note object owns its title, and a shelf object keeps a copy in its own row. `Env` is your Worker's, with the shelf
-bound as `SHELF`:
+```text
+  Owner DO (SQLite)
+  +-------------------------------------+
+  | transactionSync:                    |
+  |   1. write your table               |
+  |   2. owner.touch() -> {gen:1,seq:4} |
+  +------------------+------------------+
+                     | alarm-backed push (per-lane backoff, latest state)
+         +-----------+--------------+--------------------+
+         v                          v                    v
+   Follower DO                  R2 Object          External Effect
+   writes only if               ETag CAS +         webhook / email / job
+   {1,4} > held                 tombstones         key: note.title:<id>:1.4
+```
+
+## When to reach for Cato
+
+- **Index and directory Durable Objects:** Keep a `Workspace`, `Shelf`, or `User` summary object in sync with many per-entity objects (`Document`, `Agent`, `Room`).
+- **Public or edge-cached R2 snapshots:** Publish Durable Object state to R2 safely with ETag compare-and-set so late writers leave newer snapshots intact.
+- **Reliable external side effects:** Trigger webhooks, emails, or build jobs out of a DO write with exponential backoff and deterministic idempotency keys.
+
+## Quick start
+
+```sh
+npm install @smzd/cato
+```
+
+### 1. Replicate a fact from an Owner DO to a Follower DO
+
+A `Note` object owns its title, and a `Shelf` object keeps a denormalized copy in its own SQLite table. `Env` is your Worker's environment, with `SHELF` bound to `Shelf`:
 
 ```ts
 import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
 import { defineFact, defineFollow, FactDelivery, FactOwner, type ApplyAnswer } from '@smzd/cato';
 
-const noteTitle = defineFact({ name: 'note.title', shape: z.object({ title: z.string() }) });
+const noteTitle = defineFact({
+  name: 'note.title',
+  shape: z.object({ title: z.string() }),
+});
 
 export class Note extends DurableObject<Env> {
   private readonly sql = this.ctx.storage.sql;
+  private readonly noteId = this.ctx.id.toString();
   private readonly owner = new FactOwner(this.sql);
   private readonly delivery = new FactDelivery(noteTitle, {
     sql: this.sql,
-    read: () => this.sql.exec<{ title: string }>('SELECT title FROM note').one(),
-    followers: () => [{ name: 'shelf', send: (envelope) => this.env.SHELF.getByName('shelf').apply(envelope) }],
+    read: () => this.sql.exec<{ title: string }>('SELECT title FROM note WHERE id = 1').one(),
+    followers: () => [
+      { name: 'shelf', send: (envelope) => this.env.SHELF.getByName('shelf').apply(envelope) },
+    ],
     scheduleAlarm: () => this.book(),
   });
 
@@ -38,26 +70,30 @@ export class Note extends DurableObject<Env> {
     super(ctx, env);
     FactOwner.install(ctx.storage.sql);
     FactOwner.installDeliveryIndex(ctx.storage.sql);
-    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY CHECK (id = 1), title TEXT NOT NULL)');
+    ctx.storage.sql.exec(
+      'CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY CHECK (id = 1), title TEXT NOT NULL)',
+    );
   }
 
-  async retitle(key: string, title: string) {
-    // The change and its number commit together.
+  async retitle(title: string) {
+    // The write and its monotonic version commit in one SQLite transaction.
     this.ctx.storage.transactionSync(() => {
-      this.sql.exec('INSERT INTO note (id, title) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title', title);
-      this.owner.touch(noteTitle, key);
+      this.sql.exec(
+        'INSERT INTO note (id, title) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title',
+        title,
+      );
+      this.owner.touch(noteTitle, this.noteId);
     });
-    // Sends the latest title. A send that fails stays owed, and the alarm tries it again with backoff.
+    // Pushes the latest title. Failed sends stay owed and retry on the alarm with backoff.
     await this.delivery.deliver();
   }
 
   async alarm() {
     await this.delivery.deliverDue(Date.now());
-    // The object owns its alarm: the run booked only around its sends, so the alarm books what comes next.
+    // The object keeps full ownership of its alarm, booking the earliest run across all its work.
     await this.book();
   }
 
-  /** The note's one alarm, at the delivery's next run. An object with other work books the earliest of all. */
   private async book() {
     const at = this.delivery.nextAt(Date.now());
     if (at !== null) await this.ctx.storage.setAlarm(at);
@@ -65,15 +101,21 @@ export class Note extends DurableObject<Env> {
 }
 
 const shelfFollow = defineFollow(noteTitle, {
-  // A note the shelf has not held yet has no version, so its first delivery makes its row.
+  // Returning version: null lets the first delivery create the follower row.
   held: (sql: SqlStorage, key) => {
-    const row = sql.exec<{ src_gen: number; src_seq: number }>('SELECT src_gen, src_seq FROM shelf WHERE note_id = ?', key).toArray()[0];
+    const row = sql
+      .exec<{ src_gen: number; src_seq: number }>('SELECT src_gen, src_seq FROM shelf WHERE note_id = ?', key)
+      .toArray()[0];
     return { row: key, version: row === undefined ? null : { gen: row.src_gen, seq: row.src_seq } };
   },
   write: (sql, key, value, version) => {
     sql.exec(
-      'INSERT INTO shelf (note_id, title, src_gen, src_seq) VALUES (?, ?, ?, ?) ON CONFLICT (note_id) DO UPDATE SET title = excluded.title, src_gen = excluded.src_gen, src_seq = excluded.src_seq',
-      key, value.title, version.gen, version.seq,
+      `INSERT INTO shelf (note_id, title, src_gen, src_seq) VALUES (?, ?, ?, ?)
+       ON CONFLICT (note_id) DO UPDATE SET title = excluded.title, src_gen = excluded.src_gen, src_seq = excluded.src_seq`,
+      key,
+      value.title,
+      version.gen,
+      version.seq,
     );
   },
 });
@@ -81,158 +123,186 @@ const shelfFollow = defineFollow(noteTitle, {
 export class Shelf extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS shelf (note_id TEXT PRIMARY KEY, title TEXT NOT NULL, src_gen INTEGER NOT NULL, src_seq INTEGER NOT NULL)');
+    ctx.storage.sql.exec(
+      'CREATE TABLE IF NOT EXISTS shelf (note_id TEXT PRIMARY KEY, title TEXT NOT NULL, src_gen INTEGER NOT NULL, src_seq INTEGER NOT NULL)',
+    );
   }
 
-  // Decoded here, where it enters. A late or repeated envelope answers `held` and writes nothing.
+  // Decoded at the boundary. Late or repeated envelopes answer `held` and write nothing.
   apply(delivered: unknown): ApplyAnswer {
     return this.ctx.storage.transactionSync(() => shelfFollow.apply(this.ctx.storage.sql, delivered).answer);
   }
 }
 ```
 
-`tests/fixtures/fact-objects.ts` drives an owner and a follower through commands and restores, and
-`tests/facts.workers.test.ts` runs them in workerd.
+For a full walkthrough including idempotent commands and backup restores running in `workerd`, see `tests/fixtures/fact-objects.ts` and `tests/facts.workers.test.ts`.
 
-## What Cato guarantees
+### 2. Follow into R2 with ETag compare-and-set
 
-- **One owner numbers each change.** A fact has exactly one owner: the object that alone changes it. The owner gives
-  every change a version `{ gen, seq }`. `seq` goes up once per owner transaction that changes the fact. `gen` goes up
-  only when the owner is restored or rebuilt, so followers accept the restored state. Versions compare on `gen`
-  first. No clock goes into a version, because clocks repeat and step back.
-- **A copy takes a newer number only.** A follower stores the owner's version next to the value. It writes a
-  delivery only when that version is newer than the one it holds. A late send, a repeated send or a reordered send
-  cannot roll it back. A delivery that does not decode is answered `unreadable` and never written.
-- **Delivery by push, never by poll.** The owner keeps a cursor for each follower, written in the same transaction
-  as the change, so it records what that follower is owed. The owner sends the latest value and settles the cursor
-  only on the answer for the version it sent. A follower that fails is retried with backoff and never dropped. A
-  follower that cannot read a delivery yet, as one on an older release cannot, answers `unreadable`, is retried the
-  same way, and catches up once it is deployed. A follower that refuses a delivery for a reason about its own state
-  answers `refused`, which settles. A follower that was rebuilt asks again and is owed everything.
-- **Side effects run at least once for the latest version.** Work for an outside service (a build, an email, a
-  webhook) is an effect. It follows the owner's cursor like any other follower: it runs for the latest version,
-  skipping changes made while it waited, and is retried until the receiver answers. Every try of one version carries
-  the idempotency key `${fact}:${key}:${gen}.${seq}`, so the work happens once where the receiver de-duplicates on
-  that key.
-
-The cursor plays the part of a transactional outbox, so there is no outbox table to keep. The pure decisions
-(`newer`, `answerDelivery`, `owes`, `settledCursor`, `decideOwned`) are in `src/core.ts` and `src/command.ts`. Model
-checks drive them over every order of sends, losses, restarts, restores and rewinds, until nothing is left owed.
-
-## What Cato doesn't do
-
-- **Client sync.** No browser SDK, no offline mode, no live queries. Cato keeps Durable Objects in sync with each
-  other.
-- **Several writers.** Each value has one owner, and only the owner changes it. Nothing is merged.
-- **Every change.** A copy gets the latest version, so changes made before delivery are skipped. For work that must
-  run for every event, give each event its own key.
-- **Exactly once.** An effect is retried under the same idempotency key until the receiver answers. It runs once only
-  where the receiver de-duplicates on that key.
-- **Broadcast.** The owner keeps a cursor for every copy, so sending one value to thousands of copies is a pub/sub
-  job.
-
-## API
-
-| Export | What it does |
-| --- | --- |
-| `defineFact({ name, shape })` | Names a fact and gives the schema that every delivered value is decoded with: any Standard Schema v1 validator. The fact keeps the shape's own type, so you can still use it as that library's schema. |
-| `FactOwner.install(sql)` | Creates the owner's tables `fact_version` and `fact_cursor`. Run it with the object's schema steps. `FACT_OWNER_TABLES` holds the same DDL as a string. |
-| `FactOwner.installDeliveryIndex(sql)` | Adds the owed-lane index a delivery reads to those tables: a stamp per change, kept by triggers, and per lane the time of its next try. Run it after `install`, as a schema step of its own, or at every start (one read once it is there). A step written as SQL runs `FACT_DELIVERY_INDEX_COLUMNS` (one `ALTER TABLE` each) and then `FACT_DELIVERY_INDEX_OBJECTS`. A delivery over tables without it throws, naming it. |
-| `new FactOwner(sql)` | The owner side. Call its methods inside the object's synchronous transaction. |
-| `owner.touch(fact, key)` | Numbers a change. Call it in the same transaction that changed what the fact reads. |
-| `owner.deliver(fact, key, read, { name, send })` | Sends one follower the value `read` returns, if the follower's cursor says it is owed, then settles the cursor on the answer. A `send` that throws is reported as `unreachable`, and the cursor is left owing. So is an `unreadable` answer, with the follower's reason after `unreadable:`. A `refused` answer settles the cursor. |
-| `owner.ask(fact, key, follower)` | A follower asks for the fact again (for example after it was rebuilt). It starts a new life for that follower's cursor and is owed whatever the owner holds. |
-| `owner.started(fact, key, unsent)`, `owner.restored(fact, key, gen)` | Number a change the previous release made but never sent, and a restore. `gen` comes from the restore's authority: `FRESH_KEY_GEN` for a key no follower has held. |
-| `owner.followers`, `owes`, `version`, `followed` | Read cursors, and relay a fact you follow as an owner of your own. |
-| `owner.forget(fact, key, followers?)` | Drops a one-time key (like an ended sign-in) once no follower of the fact in the object is owed it. Every `FactDelivery` and `EffectDelivery` built over the same storage names its own followers, including one that has not reviewed the key yet. List in `followers` only the followers you deliver to by hand with `owner.deliver`. While one is owed, it returns `false` and writes nothing. Build an object's deliveries with the object, so every follower is known before a forget. An effect's `forget(key)` goes through it: call it from each effect's `answered`, and the last effect to answer drops the key. Never reuse a forgotten key: it is numbered from the start, so followers ignore it and receivers take it as already done. |
-| `defineFollow(fact, { held, write })` | The follower side. `apply(tx, delivered)` decodes the delivery, then writes it only over an older version. It answers `applied`, `held`, `absent` (there is no row for the key) or `unreadable` (the delivery did not decode; the owner sends it again), and never throws on input. A follower written by hand answers `refused` when its own state rules the delivery out, and that settles the cursor. |
-| `FactDelivery`, `EffectDelivery` | Deliver every owed key to every follower from the object's alarm. Each (key, follower) lane runs on its own, so one unreachable follower holds up no other. A lane allows one send in flight, and retries back off from 2 s to 5 min, after an outage or an `unreadable` answer alike. No write and no alarm tries a lane before its retry: `deliver()` after a write is `deliverDue(Date.now())`, so it sends what is due and shares every send in flight. A new version of a lane in backoff waits for that retry too. A lane its follower asked for (`owner.ask`) is due at once. `deliverKey(key)` (on `FactDelivery`) is for a caller that waits on one key, such as a person signing in: it sends that key to each follower owed it at once, whatever the retry, one try per lane, shares a send in flight, and on an outage dates the next retry like every other send. It tries no other key. A run sends at most `DELIVERY_RUN_LANES` (32) lanes, and each change is reviewed once per follower, so clearing a backlog costs a few SQL calls per key. `delivers(key)`, if given, leaves a key owed and unsent; it is asked again when the key changes or is asked for. |
-| `delivery.owed()` | Lists the lanes (`OwedLane[]`) a `FactDelivery` or `EffectDelivery` still owes, with the version owed, the last answered and the next try. It writes nothing. See [When a copy is stale](#when-a-copy-is-stale). |
-| `scheduleAlarm` (the holder's) | Books the object's alarm no later than `nextAt`, keeping the object's other work. A delivery calls it only around its own sends: once before they leave, and no send leaves until it resolves; and once after they end. A call that sends nothing does not call it, in the alarm's run too, so the object's `alarm()` books its own next run, `nextAt` among it. |
-| `defineEffect(fact, { name, run })` | An outside effect, delivered as follower `effect:<name>`. `run(envelope, idempotencyKey)` answers `done`, `gone` or `refused`, which all settle the cursor, or throws on an outage, which settles nothing. `refused` is the receiver's answer about the work, so it is final: the lane reports `absent`, as for `gone`, and the refusal is logged. A receiver that cannot read the request yet makes `run` throw, so it is tried again. |
-| `defineCommandFact({ name, shape, refusal, step, settles })`, `owner.change(...)` | A fact the owner changes on a caller's request. `step` decides each command against the value the owner holds. A repeated `commandId` gets the answer that was kept for it. `write` stores the changed value and must number the change its followers take (`owner.touch`); `change` itself numbers nothing. `FactOwner.installCommands(sql)` creates `fact_command`. |
-| `writeFollower(bucket, key, write)` | A follower stored as an R2 object. It writes only over an older version, using a compare-and-set on the ETag. A removal is written as a tombstone body, not a delete. |
-| `FactsManifest` | The type of a deployable's list of the facts it owns and the columns it follows, for tooling. |
-
-The subpaths `@smzd/cato/core`, `@smzd/cato/fact` and `@smzd/cato/command` hold no I/O and need no Workers types, so
-they also load in Node: the pure decisions for model checks, and `defineFact`, `decodeEnvelope` and the `Fact` and
-`Envelope` types for contracts built outside Workers.
-
-## When a copy is stale
-
-Ask the owner object what its delivery still owes. `delivery.owed()` (on `FactDelivery` and `EffectDelivery`) lists
-each owed lane, the earliest next try first. Each lane gives the key, the follower, the version owed, the version the
-follower last answered for, and when the lane is next tried. The read writes nothing, and it lists at most 100 lanes
-per follower, so its cost stays the same whatever the backlog.
+`writeFollower` keeps a versioned copy in R2 and writes only over an older version using an ETag compare-and-set. You can call it standalone or plug it directly into `FactDelivery` as a follower. Include the version in the body so identical content at different versions produces distinct ETags, and write removals as tombstone bodies so a late create cannot resurrect a deleted object:
 
 ```ts
-// In the note above, behind an operator-only route.
+import { writeFollower, type DeliveryFollower } from '@smzd/cato';
+
+const r2Follower = (bucket: R2Bucket): DeliveryFollower<'note.title', { title: string }> => ({
+  name: 'r2',
+  send: async (envelope) => {
+    const res = await writeFollower(bucket, `notes/${envelope.key}.json`, {
+      version: envelope.version,
+      body: JSON.stringify({ ...envelope.value, version: envelope.version }),
+      meta: { noteId: envelope.key },
+    });
+    if (res.kind === 'outage') throw new Error(`R2 CAS contention after ${res.attempts} attempts`);
+    return res.kind === 'applied'
+      ? { kind: 'applied', version: envelope.version }
+      : { kind: 'held', version: res.stored };
+  },
+});
+```
+
+### 3. Drive external side effects with deterministic idempotency keys
+
+`defineEffect` and `EffectDelivery` run webhooks, emails, or build triggers on the same owner cursors. Every retry for a version sends the exact same idempotency key (`${fact}:${key}:${gen}.${seq}`):
+
+```ts
+import { defineEffect, EffectDelivery } from '@smzd/cato';
+
+const notifyWebhook = defineEffect(noteTitle, {
+  name: 'webhook',
+  run: async (envelope, idempotencyKey) => {
+    const res = await fetch(WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(envelope.value),
+    });
+    if (res.status === 410) return { kind: 'gone', reason: 'endpoint removed' };
+    if (res.status === 422) return { kind: 'refused', reason: await res.text() };
+    if (!res.ok) throw new Error(`HTTP ${res.status}`); // stays owed, retried with backoff
+    return { kind: 'done' };
+  },
+});
+
+// Construct `new EffectDelivery(notifyWebhook, { sql, read, scheduleAlarm })` alongside `FactDelivery`.
+// When an object runs multiple deliveries, book its single alarm at the earliest non-null `nextAt(now)` across all of them.
+```
+
+## Why Cato
+
+| | Direct DO RPC | Cloudflare Queues | Hand-rolled outbox | **Cato** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Survives DO eviction** | No | Yes | Yes | **Yes** |
+| **Prevents stale overwrites** | No | Manual | Manual | **Yes (`{ gen, seq }`)** |
+| **Rolling schema deploys** | No | Manual DLQ | Manual | **Yes (retries `unreadable`)** |
+| **Runtime cost & reads** | Low (drops on fail) | Queue ops + billing | Table grows / scans | **Indexed `O(1)` per lane (~7 rows/key)** |
+| **Self-contained on DO** | Yes | Extra infra | Yes | **Yes (2 indexed tables)** |
+
+## How it works
+
+- **Monotonic.** Every owner transaction that changes a fact increments its `{ gen, seq }` version (`seq` rises per write; `gen` rises only on a backup restore or rebuild, and compares first). Copies store the version beside the value and accept strictly newer versions, without relying on wall clocks.
+- **Single-owner.** Each fact has one owner Durable Object that decides its state and numbers its changes. Every other DO, R2 object, and external effect follows that owner.
+- **Push-driven.** Instead of a growing outbox table, the owner keeps one cursor per `(key, follower)` in SQLite, keeping storage at `O(keys x followers)`. A follower is **owed** a key whenever its cursor trails the owner's version. Each `(key, follower)` pair runs on an independent lane with backoff from 2 s to 5 min so one unreachable follower leaves every other lane moving.
+- **Deploy-safe.** Followers decode every envelope synchronously with your Standard Schema v1 validator (Zod, Valibot, ArkType). When an owner deploys a new field or enum value before a follower, the older follower answers `unreadable`; Cato backs off and retries until the follower deploys and catches up automatically.
+- **Idempotent.** External effects follow the same cursor as any other follower, skipping superseded intermediate writes and retrying the latest version under `${fact}:${key}:${gen}.${seq}` until the receiver answers.
+
+### Verified by explicit-state model checking
+
+The pure decision engine (`src/core.ts` and `src/command.ts`) and the delivery engines built on it are verified by explicit-state search (`tests/*.model.test.ts`) across every reachable interleaving of writes, evictions, backups, restores, follower rewinds, row deletions, duplicate or reordered RPCs, and release rollbacks in small bounded scenarios, checking convergence from every state. End-to-end storage, alarm, and R2 behavior runs in local `workerd` tests (`tests/*.workers.test.ts`).
+
+### Bounded SQLite cost and pure Node subpaths
+
+- **Bounded SQLite cost:** `FactDelivery` tracks changes through an indexed stamp rather than scanning tables. Each run reviews changed keys once per follower and sends at most `DELIVERY_RUN_LANES` (32) lanes in parallel, clearing a 10,000-key backlog in about 9 SQL calls reading 7 rows per key.
+- **Pure Node subpaths:** `@smzd/cato/core`, `@smzd/cato/fact`, and `@smzd/cato/command` have zero I/O and work without Cloudflare Workers types, so you can share fact definitions and run model checks directly in Node.
+
+## Observability and recovery
+
+Ask any owner object what its delivery still owes with `delivery.owed()` (available on `FactDelivery` and `EffectDelivery`). The read writes nothing, returns earliest-due lanes first, and caps output at 100 lanes per follower so cost stays flat regardless of backlog size:
+
+```ts
+// Expose behind an operator-only route on the owner DO:
 owed() {
   return this.delivery.owed();
 }
 // [{ key: 'n1', follower: 'shelf', owed: { gen: 1, seq: 4 }, answered: { gen: 1, seq: 3 }, nextAt: 1797529262000 }]
 ```
 
-`nextAt` is 0 for a lane being tried now, or due at once because its key changed or its follower asked and it has not
-been tried since. A later time is a retry after an outage or an `unreadable` answer. `answered: null` means the follower has
-answered nothing in its current life. A listed lane is owed.
+- `nextAt: 0` means the lane is in flight right now, or due immediately because its key changed or its follower asked for a resync.
+- A timestamp in `nextAt` is the scheduled retry after an outage or an `unreadable` answer.
+- `answered: null` means the follower has not yet answered in its current **life** (a per-lane resync counter incremented by `owner.ask`, ensuring an in-flight answer from before a rebuild cannot settle the new resync).
 
-Every failed try is logged with what failed, how long the lane has been failing, and when it is next tried:
+Every failed delivery attempt logs what failed, how long the lane has been failing, and when it retries next:
 
-```
+```text
 note.title n1 to shelf was not taken: shelf unreachable; failing for 42 s; next try at 2026-12-17T17:41:02.000Z
 ```
 
-The time counts from the first try the object made since the lane was last answered. An ask starts the lane's new
-life, so a lane first tried after its follower asked counts from that try. A lane the object first finds already
-holding a retry has been failing since before the object was evicted, and the line says its start is not known:
-`failing since before this object started, for a time not known`. An `unreadable` answer is logged the same way, with
-the follower's reason after `unreadable:`. A `refused` answer settles the lane and is logged once, as
-`note.title n1 to shelf was refused for good: <reason>`.
+If an owner was evicted while a lane was already in backoff, the failure duration is reported as `failing since before this object started, for a time not known`. An `unreadable` response logs the same way with `unreadable: <reason>`. A `refused` response settles the cursor and logs once as `<about> was refused for good: <reason>`.
 
-A delivery no release can read (an owner whose value breaks the fact's own shape) is tried every five minutes once its
-backoff reaches the cap, listed and logged each time, until the owner's next change; until then the key cannot be
-forgotten.
+If an owner bug emits a value that violates its own schema, the lane retries every 5 minutes at the backoff cap (remaining visible in `owed()` and logs) until the owner writes a valid version. Note that followers still on Cato 0.3 or earlier answer undecodable envelopes with `refused`, which settles; upgrade followers to 0.4+ for automatic `unreadable` catch-up, or call `owner.ask` once they are upgraded.
 
-A follower still on Cato 0.3 or earlier answers a delivery it cannot read `refused`, which settles as it always did,
-so the catch-up applies once followers run 0.4. Until then, `owner.ask` below owes a refused version again.
+### Resending on demand
 
-To resend a lane, use the calls Cato already has:
+- **`delivery.deliverKey(key)`** (on `FactDelivery`): Immediately tries every owed lane for a single key, bypassing backoff (useful when a user is waiting on their own key, or right after a follower recovers).
+- **`owner.ask(fact, key, follower)` followed by `delivery.deliver()`**: Starts a fresh cursor life so the follower is owed the latest value again, even if it previously answered or refused that version. Use this after a follower loses its copy or after fixing a domain refusal.
 
-- `delivery.deliverKey(key)` (on `FactDelivery`) tries the key's owed lanes now, whatever their retry. Use it once
-  the follower is back.
-- `owner.ask(fact, key, follower)`, then `delivery.deliver()`, owes the follower the latest value again in a new life,
-  even when it answered for that version or refused it. Use it when the follower lost its copy, or refused a version
-  it can now take. A follower that still holds the latest version answers `held` and keeps its copy.
+## Scope and trade-offs
 
-## Install
+Cato is intentionally focused on server-side Durable Object state replication:
 
-```sh
-npm install @smzd/cato
-```
+- **Server-to-server DO state:** Designed for keeping Durable Objects, R2 copies, and external effects consistent. For browser offline sync or reactive client queries, pair it with a dedicated client sync layer.
+- **Single-writer facts:** One owner changes each fact; there is no multi-writer conflict merging or CRDT layer.
+- **State-based (latest value):** Followers converge to the latest version, coalescing intermediate writes made while a follower was unreachable. When every individual event must be processed, give each event its own key.
+- **At-least-once effects:** Effects retry under `${fact}:${key}:${gen}.${seq}` until answered. End-to-end once-only execution holds when the downstream receiver deduplicates on that key.
+- **Targeted follower sets:** Because the owner tracks a cursor per follower, Cato fits bounded follower sets (indexes, projections, R2 snapshots, webhooks) rather than high-fanout pub/sub to thousands of subscribers.
 
-Fact shapes and command refusals are written with the validator your Worker already uses: zod 3.25 or 4, Valibot,
-ArkType, or any other [Standard Schema](https://standardschema.dev) v1 validator. Cato depends on none of them and
-checks its own envelope fields by hand. A shape must answer synchronously, because a follower applies inside its
-transaction: one that answers with a Promise makes `apply` throw, so the owner sees an outage and the delivery stays
-owed until the shape is fixed. The package ships ES modules with type declarations,
-built from this repository's TypeScript source. Its declarations name Workers types such as `SqlStorage` and
-`R2Bucket`, which your project provides: a Worker made with `npm create cloudflare` has them from `wrangler types`,
-or install `@cloudflare/workers-types`.
+## API overview
+
+### Define and own
+
+- **`defineFact({ name, shape })`**: Names a fact and attaches a synchronous Standard Schema v1 validator. Preserves your schema's exact type on `fact.shape`.
+- **`FactOwner.install(sql)`**: Creates the `fact_version` and `fact_cursor` tables (`FACT_OWNER_TABLES` exports the raw SQL).
+- **`FactOwner.installDeliveryIndex(sql)`**: Adds the owed-lane index columns, triggers, and partial indexes required by `FactDelivery` and `EffectDelivery`. Idempotent and safe to run as a migration step or on startup (`FACT_DELIVERY_INDEX_COLUMNS` and `FACT_DELIVERY_INDEX_OBJECTS` export the raw SQL).
+- **`new FactOwner(sql)`**: Owner handle whose write methods run synchronously inside your `transactionSync`.
+- **`owner.touch(fact, key)`**: Increments the key's version inside the same transaction that mutates your state.
+- **`owner.deliver(fact, key, read, { name, send })`**: Low-level single-lane send that settles the cursor on `applied`, `held`, `absent`, or `refused`, and leaves the lane owed on thrown errors or `unreadable` answers (reported as `unreachable`).
+- **`owner.ask(fact, key, follower)`**: Starts a new cursor life for `follower`, making it owed the current value again.
+- **`owner.started(fact, key, unsent)` / `owner.restored(fact, key, gen)`**: Numbers an unsent change from a rolled-back release, or bumps `gen` after a backup restore (`FRESH_KEY_GEN` for keys unseen by followers).
+- **`owner.followed(fact, key, version)` / `owner.followers` / `owner.owes` / `owner.version`**: Inspect cursors and versions, or relay a followed fact downstream under the original owner's version line.
+- **`owner.forget(fact, key, followers?)`**: Deletes version and cursor rows for a one-time key (such as an ended sign-in) once every follower registered by `FactDelivery` / `EffectDelivery` on that storage (plus any manual `followers` passed here) has settled. Returns `false` without writing while any follower is still owed. Construct deliveries with the object so every follower is registered before calling `forget`, and always use fresh keys rather than reusing a forgotten key.
+
+### Deliver and observe
+
+- **`FactDelivery` / `EffectDelivery`**: Alarm-backed multi-lane delivery engines. Each `(key, follower)` lane allows one send in flight, backs off from 2 s to 5 min on outages or `unreadable` answers, and runs up to `DELIVERY_RUN_LANES` (32) lanes per pass.
+- **`delivery.deliver()` / `delivery.deliverDue(now)`**: Sends due lanes and shares in-flight sends. Lanes in backoff wait for their retry time even if another key or the same key changes; `owner.ask` makes a lane due immediately. Pass `delivers(key)` in the holder options to defer specific keys until their next change or ask.
+- **`delivery.deliverKey(key)`** (`FactDelivery`): Sends one key's owed lanes immediately regardless of backoff, without trying other keys.
+- **`delivery.owed()`**: Lists up to 100 owed lanes (`OwedLane[]`) per follower without writing to SQLite.
+- **`delivery.nextAt(now)` / `scheduleAlarm`**: Integrate cleanly with your DO's single alarm. A delivery calls `scheduleAlarm` only around its own sends (once before sending, awaiting completion before any send leaves, and once after). Empty runs skip `scheduleAlarm`, so your `alarm()` handler books the earliest run across all work on the object.
+
+### Follow
+
+- **`defineFollow(fact, { held, write })`**: Follower projection whose `apply(tx, delivered)` decodes at the boundary and writes only over older versions. Returns `applied`, `held`, `absent`, or `unreadable` without throwing on bad input. Custom followers may also return `refused` for permanent domain rejections, which settles the cursor.
+- **`writeFollower(bucket, key, write)`**: R2 follower using ETag compare-and-set. Write removals through it as tombstone bodies rather than bare deletes.
+- **`defineEffect(fact, { name, run })`**: External side effect delivered as follower `effect:<name>`. `run(envelope, idempotencyKey)` returns `done`, `gone`, or `refused` (all settling), or throws on transient outages / temporary receiver decode mismatches to trigger backoff retries.
+
+### Commands and tooling
+
+- **`defineCommandFact({ name, shape, refusal, step, settles })` / `owner.change(...)`**: Idempotent owner-side command processing backed by `FactOwner.installCommands(sql)` (`fact_command` table). Repeated `commandId` calls return the stored answer; `write` persists the new state and calls `owner.touch` so followers receive it.
+- **`FactsManifest`**: Type describing the owned tables and followed columns of a deployable Worker for static tooling.
+- **Subpath exports**: `@smzd/cato/core`, `@smzd/cato/fact`, and `@smzd/cato/command` (zero I/O, Node-compatible).
 
 ## Requirements
 
-- Cloudflare Workers with SQLite-backed Durable Objects (`SqlStorage`, `transactionSync`). `writeFollower` also needs
-  R2. Cato itself needs no compatibility flag; its workerd tests run at compatibility date `2024-12-01` with
-  `nodejs_compat`.
-- Workers types from `wrangler types` or `@cloudflare/workers-types` 4 (Cato's own checks use `4.20260601.1`).
-- A Standard Schema v1 validator for fact shapes. Cato's checks use zod `3.25.76`, its `zod/v4` entry, and a
-  hand-written schema.
-- To work on Cato: Node 22.16 or newer (tested on Node 24), whose `node:sqlite` the model checks run on.
+- **Runtime:** Cloudflare Workers with SQLite-backed Durable Objects (`SqlStorage`, `transactionSync`), plus R2 if using `writeFollower`. Requires no special compatibility flag (tested at `2024-12-01` with `nodejs_compat`).
+- **Validator:** Any [Standard Schema](https://standardschema.dev) v1 validator (Zod 3.25 or 4, Valibot, ArkType, or a hand-written schema). Cato has zero runtime dependencies and checks its own envelope fields directly. Validators must run synchronously because followers apply inside a SQLite transaction; returning a `Promise` throws so the transaction rolls back and delivery stays owed.
+- **Types:** Ships ES modules with TypeScript declarations referencing Workers types (`SqlStorage`, `R2Bucket`) provided by `wrangler types` or `@cloudflare/workers-types` v4.
 
-## Checks
+## Changelog and releases
 
-In a clone of this repository:
+See [CHANGELOG.md](./CHANGELOG.md) for release history. Releases are published via npm [trusted publishing](https://docs.npmjs.com/trusted-publishers) with provenance, 2FA-gated [staged publishing](https://docs.npmjs.com/staged-publishing/), and zero install scripts.
+
+<details>
+<summary>Local checks and release workflow</summary>
+
+Requires Node 22.16 or newer (tested on Node 24) for `node:sqlite`.
 
 ```sh
 npm ci
@@ -241,26 +311,9 @@ npm test
 npm run build
 ```
 
-`npm ci` installs exactly the tree in `package-lock.json`, the one each release is tested and published with.
+- `npm ci` installs the exact dependency tree locked in `package-lock.json` with zero dependency install scripts (`allowScripts` denies both `esbuild` and `workerd`, which npm installs as optional platform binaries by default).
+- `npm test` runs the explicit-state model checks (`tests/*.model.test.ts`) in Node and the runtime tests (`vitest.workers.config.ts`) in local `workerd`.
+- `npm run build` outputs `dist/` (run automatically before `npm pack` and `npm publish`; never committed).
+- Pushing a `v<version>` tag matching `package.json` runs `.github/workflows/release.yml`, which runs all checks on npm 12 before staging the package on npm without any npm token for 2FA maintainer approval.
 
-`npm test` runs the model checks (`tests/*.model.test.ts`) in Node and the workerd tests
-(`vitest.workers.config.ts`) in a local workerd. `npm run build` writes the npm package's `dist/` (it also runs
-before every `npm pack` and `npm publish`); `dist/` is never committed.
-
-Installing runs no dependency's install script. The two in Cato's dev tree, esbuild's and workerd's, only fetch
-the platform binary when npm did not install it as an optional dependency, which npm does by default, so
-`allowScripts` in `package.json` denies both and npm 12 has nothing to ask about.
-
-## Changes
-
-`CHANGELOG.md` lists what each release changed.
-
-## Releases
-
-Pushing a tag `v<version>` that matches `package.json` runs `.github/workflows/release.yml`. Its `checks` job
-installs the locked tree, typechecks and tests with npm 12. Only then does its `publish` job, the one job allowed to
-publish, install the same tree without running any install script and stage it on npm through
-[trusted publishing](https://docs.npmjs.com/trusted-publishers) with provenance. No npm token is involved; npm
-trusts that workflow in this repository to stage only. A staged version reaches no one until a maintainer approves
-it on npmjs.com with 2FA ([staged publishing](https://docs.npmjs.com/staged-publishing/)). A version npm already has
-is not staged again.
+</details>
