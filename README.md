@@ -32,6 +32,7 @@ Cato gives each fact one owner, numbers every change atomically inside the owner
 - **Index and directory Durable Objects:** Keep a `Workspace`, `Shelf`, or `User` summary object in sync with many per-entity objects (`Document`, `Agent`, `Room`).
 - **Public or edge-cached R2 snapshots:** Publish Durable Object state to R2 safely with ETag compare-and-set so late writers leave newer snapshots intact.
 - **Reliable external side effects:** Trigger webhooks, emails, or build jobs out of a DO write with exponential backoff and deterministic idempotency keys.
+- **Idempotent webhook and request receivers:** Deduplicate incoming deliveries on DO SQLite with the optional `Receiver` module, committing your write and its replayable answer in one transaction.
 
 ## Quick start
 
@@ -186,6 +187,39 @@ const notifyWebhook = defineEffect(noteTitle, {
 // When an object runs multiple deliveries, book its single alarm at the earliest non-null `nextAt(now)` across all of them.
 ```
 
+### 4. Deduplicate incoming webhooks and retries
+
+You shipped the webhook sender above. Your receiving Durable Object wrote the event, answered `200 OK`, and the network dropped the reply. Seconds later `EffectDelivery` retries with the exact same `Idempotency-Key`.
+
+In this example, `Receiver` returns the same event ID on a matching retry within 24 hours without inserting a second row.
+
+```ts
+import { DurableObject } from 'cloudflare:workers';
+import { z } from 'zod';
+import { Receiver } from '@smzd/cato';
+
+const outcome = z.object({ eventId: z.number().int() });
+export class WebhookInbox extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    Receiver.install(ctx.storage.sql);
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS title_events (id INTEGER PRIMARY KEY, title TEXT NOT NULL)');
+  }
+
+  recordTitle(senderId: string, key: string, title: string) {
+    const scope = JSON.stringify(['webhook', senderId, 'note.title']);
+    const receiver = new Receiver(this.ctx.storage, { scope, keepMs: 24 * 60 * 60 * 1000, outcome });
+    return receiver.receive({ key, fingerprint: JSON.stringify({ title }) }, () => ({
+      eventId: this.ctx.storage.sql.exec<{ id: number }>('INSERT INTO title_events (title) VALUES (?) RETURNING id', title).one().id,
+    }));
+  }
+}
+```
+
+Authorize the sender on every request, including retries. Scope the key to that sender, operation, and fact. Two fact names can produce the same header because Cato joins the fact and key with a colon.
+
+Pass the `Idempotency-Key` header as `key`. Build the `fingerprint` from the inputs that define the operation. Here, that’s just the title. Use a stable encoding so the same request always gives you the same fingerprint.
+
 ## Why Cato
 
 | | Direct DO RPC | Cloudflare Queues | Hand-rolled outbox | **Cato** |
@@ -251,7 +285,7 @@ Cato is intentionally focused on server-side Durable Object state replication:
 - **Server-to-server DO state:** Designed for keeping Durable Objects, R2 copies, and external effects consistent. For browser offline sync or reactive client queries, pair it with a dedicated client sync layer.
 - **Single-writer facts:** One owner changes each fact; there is no multi-writer conflict merging or CRDT layer.
 - **State-based (latest value):** Followers converge to the latest version, coalescing intermediate writes made while a follower was unreachable. When every individual event must be processed, give each event its own key.
-- **At-least-once effects:** Effects retry under `${fact}:${key}:${gen}.${seq}` until answered. End-to-end once-only execution holds when the downstream receiver deduplicates on that key.
+- **At-least-once effects:** `EffectDelivery` can retry indefinitely. `Receiver` protects local SQLite writes for `keepMs`. After expiry, the same key can run again. Remote calls need their own idempotency key or reconciliation before you retry.
 - **Targeted follower sets:** Because the owner tracks a cursor per follower, Cato fits bounded follower sets (indexes, projections, R2 snapshots, webhooks) rather than high-fanout pub/sub to thousands of subscribers.
 
 ## API overview
@@ -282,6 +316,13 @@ Cato is intentionally focused on server-side Durable Object state replication:
 - **`defineFollow(fact, { held, write })`**: Follower projection whose `apply(tx, delivered)` decodes at the boundary and writes only over older versions. Returns `applied`, `held`, `absent`, or `unreadable` without throwing on bad input. Custom followers may also return `refused` for permanent domain rejections, which settles the cursor.
 - **`writeFollower(bucket, key, write)`**: R2 follower using ETag compare-and-set. Write removals through it as tombstone bodies rather than bare deletes.
 - **`defineEffect(fact, { name, run })`**: External side effect delivered as follower `effect:<name>`. `run(envelope, idempotencyKey)` returns `done`, `gone`, or `refused` (all settling), or throws on transient outages / temporary receiver decode mismatches to trigger backoff retries.
+
+### Receive (optional)
+
+- **`Receiver.install(sql)`**: Creates the optional `cato_receipt` table and `cato_receipt_expiry` index independently of `FactOwner`. Expired rows are pruned in small batches on fresh work.
+- **`new Receiver(storage, { scope, keepMs, outcome })`**: Keeps receipts for `keepMs` milliseconds from claim and again from completion. Use a synchronous Standard Schema v1 validator that can read retained answers. Supply non-empty Unicode strings for `scope`, `key`, and `fingerprint`. NUL and lone surrogates are invalid.
+- **`receiver.receive({ key, fingerprint }, write)`**: Commits the synchronous SQLite write and its JSON answer together (`fresh`). A thrown error or failed validation rolls both back. A matching retry returns `replay`. A different fingerprint returns `conflict`. A live lease returns `pending` with `retryAt`.
+- **`receiver.claim({ key, fingerprint }, leaseMs)`**: Claim before an `await` with `leaseMs <= keepMs`. If you get `claimed`, call `finish(write)` to commit the synchronous local write and answer. Otherwise you get `replay`, `conflict`, or `pending`. Once the lease expires, a matching retry can take over. On an expired or replaced claim, `finish` returns `stale` and skips the write.
 
 ### Commands and tooling
 

@@ -4,6 +4,15 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- `Receiver.receive` commits a local SQLite write and its typed answer together. Retries replay the answer or
+  report conflicting input. For work across awaits, `claim` grants a lease and only its current holder can finish.
+  Install the optional receipt table and expiry index with `Receiver.install`. After retention expires a key can
+  run again. Remote actions still need their own deduplication.
+
 ## [0.4.1] - 2026-12-18
 
 ### Changed
