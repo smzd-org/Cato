@@ -33,7 +33,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { answerDelivery, newer, type ApplyAnswer, type Version } from '../src/core';
-import { DELIVERY_RUN_LANES, FactDelivery, deliveryRetryAt, type DeliveredTo, type DeliveryFollower } from '../src/delivery';
+import { DELIVERY_RUN_LANES, FactDelivery, type DeliveredTo, type DeliveryFollower } from '../src/delivery';
 import { defineFact, type Envelope } from '../src/fact';
 import { FactOwner } from '../src/owner';
 import { sqliteStorage } from './fixtures/sqlite-storage';
@@ -156,12 +156,19 @@ class World {
     const owedRetry = this.retryAt[to];
     if (owedRetry !== null && this.now < owedRetry) this.breaches.push(`not early: ${to}'s send left at ${this.at(this.now)}, before its retry at ${this.at(owedRetry)}`);
     const since = this.since[to] ?? this.now;
-    const retry = deliveryRetryAt(since, this.now);
+    const retry = this.datedRetry(to);
+    if (retry < this.now + 2_000) this.breaches.push('send booked a rapid retry');
     if (this.alarm === null || this.alarm > retry) {
       this.breaches.push(`booked before it leaves: ${to}'s send left with the alarm at ${this.at(this.alarm)}, its retry at ${this.at(retry)}`);
     }
     this.since[to] = since;
     this.retryAt[to] = retry;
+  }
+
+  private datedRetry(to: Name): number {
+    const { due } = this.sql.exec<{ due: number | null }>('SELECT due FROM fact_cursor WHERE fact = ? AND key = ? AND follower = ?', siteVersion.name, KEY, to).one();
+    if (due === null || due <= this.now || due > this.now + 300_000) throw new Error(`${to} has no bounded retry`);
+    return due;
   }
 
   async apply(event: Event): Promise<void> {
@@ -177,7 +184,18 @@ class World {
         break;
       case 'deliver': this.watch(this.delivery.deliver()); break;
       case 'fire': this.fire(); break;
-      case 'arrive': this.arrive(event.index, event.outcome); break;
+      case 'arrive': {
+        const send = this.sends[event.index];
+        this.arrive(event.index, event.outcome);
+        if (send?.instance === this.instance && this.failed[send.to]) {
+          await settle();
+          // A late failure can move an expired retry forward. No later event may send before the new date.
+          const retry = this.datedRetry(send.to);
+          if (retry < (this.retryAt[send.to] ?? 0)) this.breaches.push('failure shortened the wait');
+          this.retryAt[send.to] = retry;
+        }
+        break;
+      }
       case 'stop':
         // A send the stop cut off goes unheard, as an outage: its lane waits for the retry dated before it left.
         for (const send of this.sends) if (send.instance === this.instance) this.failed[send.to] = true;
@@ -376,6 +394,7 @@ const WORLDS = {
 describe('one key delivered to two followers under one alarm, every order', () => {
   beforeAll(() => {
     vi.useFakeTimers({ toFake: ['Date'] });
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
   });
   afterAll(() => {

@@ -91,7 +91,18 @@ export function nameFollowers(sql: SqlStorage, fact: Fact<string, unknown>, foll
  * What one delivery came to: nothing owed, the follower's answer, or why the follower did not take it (unreached, or
  * it could not read it), which settles nothing.
  */
-export type Delivered = Settling | { kind: 'current' } | { kind: 'unreachable'; reason: string };
+export type Delivered = Settling | { kind: 'current' } | { kind: 'unreachable'; reason: string; overloaded?: true };
+
+/** A sender may wrap a Cloudflare exception with context. Causes can form a cycle. */
+function overloaded(error: unknown): boolean {
+  const seen = new Set<object>();
+  while (typeof error === 'object' && error !== null && !seen.has(error)) {
+    if ('overloaded' in error && error.overloaded === true) return true;
+    seen.add(error);
+    error = 'cause' in error ? error.cause : undefined;
+  }
+  return false;
+}
 
 type CursorRow = { life: number; gen: number | null; seq: number | null };
 
@@ -251,7 +262,8 @@ export class FactOwner {
     try {
       answer = await follower.send(envelope);
     } catch (error) {
-      return { kind: 'unreachable', reason: error instanceof Error ? error.message : String(error) };
+      const reason = error instanceof Error ? error.message : String(error);
+      return overloaded(error) ? { kind: 'unreachable', reason, overloaded: true } : { kind: 'unreachable', reason };
     }
     if (answer.kind === 'unreadable') return { kind: 'unreachable', reason: `unreadable: ${answer.reason}` };
     // The cursor is read again: an ask that arrived during the send started a life this answer does not settle.

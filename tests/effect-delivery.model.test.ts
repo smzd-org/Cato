@@ -238,6 +238,7 @@ const WORLDS = {
 describe('an effect of many keys, every order', () => {
   beforeAll(() => {
     vi.useFakeTimers({ toFake: ['Date'] });
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
   });
   afterAll(() => {

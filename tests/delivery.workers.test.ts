@@ -45,6 +45,89 @@ describe('two effects of one fact, each forgetting the keys it answers', () => {
 });
 
 describe('a lane in backoff', () => {
+  it('keeps an overloaded effect owed across edits and restart, starting the wait at the failure', async () => {
+    await inNote(async ({ sql }) => {
+      const owner = new FactOwner(sql);
+      const sent: number[] = [];
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const start = () => new EffectDelivery(defineEffect(noteTitle, {
+        name: 'index', run: ({ version }) => {
+          sent.push(version.seq);
+          if (sent.length > 1) return Promise.resolve({ kind: 'done' });
+          now += 10_000;
+          throw new Error('index unavailable', { cause: Object.assign(new Error('busy'), { overloaded: true }) });
+        },
+      }), { sql, read, scheduleAlarm: () => Promise.resolve() });
+      try {
+        owner.touch(noteTitle, 'a');
+        const delivery = start();
+        const answer = await delivery.deliver();
+        const retry = delivery.nextAt(now);
+        expect(retry).toBeGreaterThanOrEqual(now + 30_000);
+        expect(answer[0]?.delivered).toMatchObject({ kind: 'unreachable', overloaded: true });
+        const restarted = start();
+        owner.touch(noteTitle, 'a');
+        await restarted.deliver();
+        expect(restarted.nextAt(now)).toBe(retry);
+        now = Number(retry);
+        await restarted.deliver();
+        expect(sent).toEqual([1, 2]);
+        expect(restarted.owes()).toBe(false);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
+
+  it('spreads simultaneous failures even at the cap and after a restart', async () => {
+    await inNote(async ({ sql }) => {
+      const owner = new FactOwner(sql);
+      const start = () => new FactDelivery(noteTitle, {
+        sql, read, scheduleAlarm: () => Promise.resolve(),
+        followers: () => [{ name: 'shelf', send: () => Promise.reject(new Error('offline')) }],
+      });
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      let draw = 0;
+      const random = vi.spyOn(Math, 'random').mockImplementation(() => (draw++ % 4) / 4);
+      try {
+        for (const key of ['a', 'b', 'c', 'd']) owner.touch(noteTitle, key);
+        const delivery = start();
+        for (const [sender, min, max] of [[delivery, 2_000, 4_000], [delivery, 150_000, 300_000], [start(), 30_000, 300_000]] as const) {
+          await sender.deliver();
+          const waits = sender.owed().map(({ nextAt }) => nextAt - now);
+          expect(new Set(waits).size).toBeGreaterThan(1);
+          expect(Math.min(...waits)).toBeGreaterThanOrEqual(min);
+          expect(Math.max(...waits)).toBeLessThanOrEqual(max);
+          now += 600_000;
+        }
+      } finally {
+        random.mockRestore();
+        clock.mockRestore();
+      }
+    });
+  });
+
+  it('yields a continuously changing key to another run without marking it answered', async () => {
+    await inNote(async ({ sql }) => {
+      const owner = new FactOwner(sql);
+      const answered = vi.fn();
+      const delivery = new FactDelivery(noteTitle, {
+        sql, read, answered, scheduleAlarm: () => Promise.resolve(),
+        followers: () => [{ name: 'shelf', send: ({ version }) => {
+          if (version.seq < 10) owner.touch(noteTitle, 'a');
+          return Promise.resolve({ kind: 'applied', version });
+        } }],
+      });
+      owner.touch(noteTitle, 'a');
+      await delivery.deliver();
+      expect(answered).not.toHaveBeenCalled();
+      expect(delivery.isDue(Date.now())).toBe(true);
+      expect(delivery.owes('a', 'shelf')).toBe(true);
+    });
+  });
+
   it('is not tried again by the deliveries of other keys\' changes, and is tried at its retry', async () => {
     await inNote(async (storage) => {
       const owner = new FactOwner(storage.sql);

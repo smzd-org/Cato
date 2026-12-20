@@ -4,6 +4,15 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-20
+
+### Fixed
+
+- Fact and effect deliveries spread retries even at the five-minute cap. Cloudflare overloads leave work owed
+  and delay automatic retry by at least 30 seconds. Low-level callers see `overloaded: true` on that
+  `unreachable` result. Existing cursor dates and versions need no migration.
+- A continuously changing key gets one catch-up send per run. Further changes stay due for the next run.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added

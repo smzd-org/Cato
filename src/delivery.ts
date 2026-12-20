@@ -4,6 +4,7 @@ import { FactOwner, cursorOf, hasDeliveryIndex, nameFollowers, type Delivered } 
 
 const RETRY_MIN = 2_000;
 const RETRY_CAP = 5 * 60_000;
+const OVERLOAD_WAIT = 30_000;
 
 /**
  * The most lanes one run sends side by side, and dates per follower: an object owing many keys (a sign-out that ends
@@ -11,9 +12,16 @@ const RETRY_CAP = 5 * 60_000;
  */
 export const DELIVERY_RUN_LANES = 32;
 
-/** The next try after an outage: the wait doubles with each, as the time since the lane fell due, up to five minutes. */
+/** Deterministic base time for callers scheduling their own work. Delivery spreads attempts around this backoff. */
 export function deliveryRetryAt(since: number, now: number): number {
   return now + Math.min(Math.max(now - since, RETRY_MIN), RETRY_CAP);
+}
+
+/** Sample inside the cap. After eviction the previous failure might have been an overload. */
+export function laneRetryAt(since: number, now: number, cautious: boolean): number {
+  const base = deliveryRetryAt(since, now) - now;
+  const low = Math.min(cautious ? Math.max(base, OVERLOAD_WAIT) : base, RETRY_CAP / 2);
+  return now + low + Math.floor(Math.random() * low);
 }
 
 /** One follower of the fact, by the name its cursors hold: `send` answers, or throws on an outage. */
@@ -161,7 +169,7 @@ export class FactDelivery<Name extends string, Value> {
   }
 
   /**
-   * Sends each lane due by `now` what it is owed, and again for a version numbered during its send; a lane in backoff
+   * Sends each lane due by `now` what it is owed, and once more for a version numbered during its send; a lane in backoff
    * waits for its retry, whatever changed. Shares every lane in flight. Books the alarm before the sends leave and after
    * they end; a call that sends nothing books nothing.
    */
@@ -259,18 +267,22 @@ export class FactDelivery<Name extends string, Value> {
   }
 
   /**
-   * Sends until the lane is owed nothing or is unreachable; a send after the first books its own retry first. A lane
-   * read as owed nothing is cleared in the same turn; an unreachable one keeps its retry.
+   * Catch up once, then yield a continuously changing key to the next run. Only a current lane may be forgotten.
    */
   private async deliverOwed(lane: Lane<Name, Value>, first: Backoff): Promise<Delivered> {
     const { key, follower } = lane;
     let delivered = await this.send(lane, first);
-    while (delivered.kind !== 'unreachable' && this.owes(key, follower.name)) {
+    if (delivered.kind === 'unreachable') return delivered;
+    if (this.owes(key, follower.name)) {
       const backoff = this.retryLater(lane);
       await this.holder.scheduleAlarm();
       delivered = await this.send(lane, backoff);
+      if (delivered.kind === 'unreachable') return delivered;
+      if (this.owes(key, follower.name)) {
+        this.date(key, follower.name, 0);
+        return delivered;
+      }
     }
-    if (delivered.kind === 'unreachable') return delivered;
     this.date(key, follower.name, null);
     if (delivered.kind !== 'current') this.holder.answered?.(key, follower.name);
     return delivered;
@@ -286,7 +298,7 @@ export class FactDelivery<Name extends string, Value> {
   private retryLater({ id, key, follower, due }: Lane<Name, Value>): Backoff {
     const now = Date.now();
     const { at, known } = this.since.get(id) ?? { at: now, known: this.inFlight.has(id) || due === 0 };
-    const backoff = { at, known, retryAt: deliveryRetryAt(at, now) };
+    const backoff = { at, known, retryAt: laneRetryAt(at, now, !known) };
     this.since.set(id, backoff);
     this.date(key, follower.name, backoff.retryAt);
     return backoff;
@@ -305,7 +317,13 @@ export class FactDelivery<Name extends string, Value> {
     const delivered = await this.owner.deliver(this.fact, key, () => this.holder.read(key), follower);
     const about = `${this.fact.name} ${key} to ${follower.name}`;
     if (delivered.kind === 'unreachable') {
-      const failing = known ? `failing for ${Math.round((Date.now() - at) / 1000)} s` : 'failing since before this object started, for a time not known';
+      const now = Date.now();
+      // A slow failure can outlive the date booked before the send. Give overload a full quiet period from receipt.
+      if (delivered.overloaded || retryAt <= now) {
+        retryAt = laneRetryAt(at, now, delivered.overloaded === true || !known);
+        this.date(key, follower.name, retryAt);
+      }
+      const failing = known ? `failing for ${Math.round((now - at) / 1000)} s` : 'failing since before this object started, for a time not known';
       console.error(`${about} was not taken: ${delivered.reason}; ${failing}; next try at ${new Date(retryAt).toISOString()}`);
       return delivered;
     }

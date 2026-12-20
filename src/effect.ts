@@ -116,15 +116,10 @@ export class EffectDelivery<Name extends string, Value> {
   /** One try; an outage throws, which the owner's delivery reads as unreachable and settles nothing on. */
   private async tryOnce(envelope: Envelope<Name, Value>): Promise<ApplyAnswer> {
     const idempotencyKey = effectKey(envelope.fact, envelope.key, envelope.version);
-    let tried: EffectTry;
-    try {
-      tried = await this.effect.run(envelope, idempotencyKey);
-    } catch (error) {
-      tried = { kind: 'outage', reason: error instanceof Error ? error.message : String(error) };
-    }
+    const tried = await this.effect.run(envelope, idempotencyKey);
     if (tried.kind === 'refused') console.error(`${idempotencyKey} was refused for good: ${tried.reason}`);
     const settles = settlesEffect(tried, envelope.version);
-    if (settles === null) throw new Error(`${idempotencyKey} ${tried.kind === 'outage' ? tried.reason : tried.kind}`);
+    if (settles === null) throw new Error(`${idempotencyKey} received no settling answer`);
     return settles;
   }
 }

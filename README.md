@@ -4,13 +4,21 @@ Keep follower Durable Objects, R2 snapshots, and external webhooks in sync direc
 
 `Monotonic` · `Single-owner` · `0 dependencies` · `Standard Schema v1` · `Model-checked` · `Apache-2.0`
 
+## What Cato guarantees
+
+- **Atomic writes.** One owner commits the change and its version in the same SQLite transaction.
+- **Latest state.** Repeated edits to a key coalesce into one update while delivery waits.
+- **Independent retries.** Each copy has its own retry time. Pending work survives restarts.
+- **Bounded batches.** Each sender starts up to 32 key and follower pairs per ordinary run.
+- **No stale overwrites.** Followers ignore older versions and duplicates.
+
+**Sharding is your responsibility.** Size each receiver for reads, fresh writes and overdue retries together. Cato spreads retry dates and backs off on overload. If alarms stall, many owners can send to the same receiver as soon as they resume. The batch limit applies to each sender separately. Cato cannot cap traffic at a shared receiver or make writes across objects atomic.
+
 ## The problem
 
 Once a Cloudflare Workers application grows past one Durable Object, the same state lives in more than one place: a document object and a workspace index, a user object and an R2 snapshot, or an order object and an external webhook.
 
 A plain RPC after a write disappears if the owner is evicted or the receiver is down, leaving copies silently stale. Retrying on your own risks out-of-order deliveries that roll a copy backwards. Rolling out a schema change across Workers can leave an older follower unable to decode incoming updates.
-
-Cato gives each fact one owner, numbers every change atomically inside the owner's SQLite transaction, and pushes the latest version to each follower on an independent retry lane. Copies accept strictly newer versions, and external side effects run under a deterministic version idempotency key.
 
 ```text
   Owner DO (SQLite)
@@ -31,7 +39,7 @@ Cato gives each fact one owner, numbers every change atomically inside the owner
 
 - **Index and directory Durable Objects:** Keep a `Workspace`, `Shelf`, or `User` summary object in sync with many per-entity objects (`Document`, `Agent`, `Room`).
 - **Public or edge-cached R2 snapshots:** Publish Durable Object state to R2 safely with ETag compare-and-set so late writers leave newer snapshots intact.
-- **Reliable external side effects:** Trigger webhooks, emails, or build jobs out of a DO write with exponential backoff and deterministic idempotency keys.
+- **Reliable external side effects:** Trigger webhooks, emails, or build jobs out of a DO write with randomized backoff and deterministic idempotency keys.
 - **Idempotent webhook and request receivers:** Deduplicate incoming deliveries on DO SQLite with the optional `Receiver` module, committing your write and its replayable answer in one transaction.
 
 ## Quick start
@@ -77,6 +85,8 @@ export class Note extends DurableObject<Env> {
   }
 
   async retitle(title: string) {
+    // This object's only alarm work is delivery. Cover a stop before the first send.
+    await this.ctx.storage.setAlarm(Date.now());
     // The write and its monotonic version commit in one SQLite transaction.
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
@@ -227,7 +237,7 @@ Pass the `Idempotency-Key` header as `key`. Build the `fingerprint` from the inp
 | **Survives DO eviction** | No | Yes | Yes | **Yes** |
 | **Prevents stale overwrites** | No | Manual | Manual | **Yes (`{ gen, seq }`)** |
 | **Rolling schema deploys** | No | Manual DLQ | Manual | **Yes (retries `unreadable`)** |
-| **Runtime cost & reads** | Low (drops on fail) | Queue ops + billing | Table grows / scans | **Indexed `O(1)` per lane (~7 rows/key)** |
+| **Runtime cost & reads** | Low (drops on fail) | Queue ops + billing | Table grows / scans | **Indexed changes and retries** |
 | **Self-contained on DO** | Yes | Extra infra | Yes | **Yes (2 indexed tables)** |
 
 ## How it works
@@ -242,12 +252,18 @@ Pass the `Idempotency-Key` header as `key`. Build the `fingerprint` from the inp
 
 The pure decision engine (`src/core.ts` and `src/command.ts`) and the delivery engines built on it are verified by explicit-state search (`tests/*.model.test.ts`) across every reachable interleaving of writes, evictions, backups, restores, follower rewinds, row deletions, duplicate or reordered RPCs, and release rollbacks in small bounded scenarios, checking convergence from every state. End-to-end storage, alarm, and R2 behavior runs in local `workerd` tests (`tests/*.workers.test.ts`).
 
-### Bounded SQLite cost and pure Node subpaths
+### Delivery batches and pure Node subpaths
 
-- **Bounded SQLite cost:** `FactDelivery` tracks changes through an indexed stamp rather than scanning tables. Each run reviews changed keys once per follower and sends at most `DELIVERY_RUN_LANES` (32) lanes in parallel, clearing a 10,000-key backlog in about 9 SQL calls reading 7 rows per key.
+- **Delivery batches.** `FactDelivery` tracks changes through an indexed stamp. An ordinary run starts up to `DELIVERY_RUN_LANES` (32) lanes in parallel and shares sends already in flight. Each lane can send once more to catch up with a concurrent write. Further edits stay due. The limit applies per run, and reviewing already current keys after an upgrade can read more rows.
 - **Pure Node subpaths:** `@smzd/cato/core`, `@smzd/cato/fact`, and `@smzd/cato/command` have zero I/O and work without Cloudflare Workers types, so you can share fact definitions and run model checks directly in Node.
 
 ## Observability and recovery
+
+Ordinary failures start with a random wait of 2–4 seconds. The window grows with time since the first unanswered attempt, up to 150–300 seconds. If a sender throws an exception with `overloaded === true` (including a wrapped cause), the wait starts at 30–60 seconds or longer, measured from the failure. A slow failure that outlasts its booked retry gets a fresh wait. The same rules cover effects.
+
+Each lane saves its retry date before sending. A restart keeps that date. If another attempt fails after the object has lost the outage start time, it uses at least the 30-second floor. Changing the value does not cancel backoff.
+
+Book the first wake with the change, then rebook the earliest `nextAt` across your work after every alarm, even an empty run. An early alarm can wake the object without resending. A late alarm can send overdue lanes immediately. Cato adds no further wait just because the alarm was late. An overload reply delays the next attempt.
 
 Ask any owner object what its delivery still owes with `delivery.owed()` (available on `FactDelivery` and `EffectDelivery`). The read writes nothing, returns earliest-due lanes first, and caps output at 100 lanes per follower so cost stays flat regardless of backlog size:
 
@@ -271,9 +287,11 @@ note.title n1 to shelf was not taken: shelf unreachable; failing for 42 s; next 
 
 If an owner was evicted while a lane was already in backoff, the failure duration is reported as `failing since before this object started, for a time not known`. An `unreadable` response logs the same way with `unreadable: <reason>`. A `refused` response settles the cursor and logs once as `<about> was refused for good: <reason>`.
 
-If an owner bug emits a value that violates its own schema, the lane retries every 5 minutes at the backoff cap (remaining visible in `owed()` and logs) until the owner writes a valid version. Note that followers still on Cato 0.3 or earlier answer undecodable envelopes with `refused`, which settles; upgrade followers to 0.4+ for automatic `unreadable` catch-up, or call `owner.ask` once they are upgraded.
+If an owner emits a value that violates its own schema, the lane stays visible in `owed()` and logs, with retries spread across the capped window until the owner writes a valid version. Followers on Cato 0.3 or earlier answer undecodable envelopes with `refused`, which settles. Upgrade followers to 0.4+ for automatic `unreadable` catch-up, or call `owner.ask` once they are upgraded.
 
 ### Resending on demand
+
+These explicit overrides can bypass even an overload wait. Keep them out of ordinary writes and automatic retry loops.
 
 - **`delivery.deliverKey(key)`** (on `FactDelivery`): Immediately tries every owed lane for a single key, bypassing backoff (useful when a user is waiting on their own key, or right after a follower recovers).
 - **`owner.ask(fact, key, follower)` followed by `delivery.deliver()`**: Starts a fresh cursor life so the follower is owed the latest value again, even if it previously answered or refused that version. Use this after a follower loses its copy or after fixing a domain refusal.
@@ -298,6 +316,7 @@ Cato is intentionally focused on server-side Durable Object state replication:
 - **`new FactOwner(sql)`**: Owner handle whose write methods run synchronously inside your `transactionSync`.
 - **`owner.touch(fact, key)`**: Increments the key's version inside the same transaction that mutates your state.
 - **`owner.deliver(fact, key, read, { name, send })`**: Low-level single-lane send that settles the cursor on `applied`, `held`, `absent`, or `refused`, and leaves the lane owed on thrown errors or `unreadable` answers (reported as `unreachable`).
+  An overload adds `overloaded: true` to that result. Low-level callers schedule their own retries. The two-argument `deliveryRetryAt(since, now)` returns the deterministic base time only. Read `delivery.nextAt(now)` for the actual scheduled time.
 - **`owner.ask(fact, key, follower)`**: Starts a new cursor life for `follower`, making it owed the current value again.
 - **`owner.started(fact, key, unsent)` / `owner.restored(fact, key, gen)`**: Numbers an unsent change from a rolled-back release, or bumps `gen` after a backup restore (`FRESH_KEY_GEN` for keys unseen by followers).
 - **`owner.followed(fact, key, version)` / `owner.followers` / `owner.owes` / `owner.version`**: Inspect cursors and versions, or relay a followed fact downstream under the original owner's version line.
