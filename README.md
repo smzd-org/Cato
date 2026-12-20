@@ -187,7 +187,7 @@ const r2Follower = (bucket: R2Bucket): DeliveryFollower<'note.title', { title: s
 
 ### 3. Drive external side effects with deterministic idempotency keys
 
-`defineEffect` and `EffectDelivery` run webhooks, emails, or build triggers on the same owner cursors. Every retry for a version sends the exact same idempotency key (`${fact}:${key}:${gen}.${seq}`):
+`defineEffect` and `EffectDelivery` run webhooks, emails, or build triggers on the same owner cursors. Every retry for a version sends the exact same idempotency key (`${fact}:${key}:${gen}.${seq}`), escaping `%` as `%25` and `:` as `%3A` in the fact name so different `(fact, key)` pairs cannot produce the same ID. The `key` segment is untouched, so callers keep their existing IDs unless the fact name includes `%` or `:`.
 
 ```ts
 import { defineEffect, EffectDelivery } from '@smzd/cato';

@@ -12,9 +12,13 @@ export type EffectAnswer = { kind: 'done' } | { kind: 'gone'; reason: string } |
 /** One try of an effect: the receiver's answer, or an outage (unreached, or an answer that does not stand). */
 export type EffectTry = EffectAnswer | { kind: 'outage'; reason: string };
 
-/** The name of the work a version caused: every try of that version names it, so the receiver runs it once. */
+/**
+ * The name of the work a version caused: every try of that version names it, so the receiver runs it once. The fact's
+ * name, its '%' and ':' escaped, ends at the first ':' and the version follows the last, so the key between may hold
+ * anything and no two works share a name. A fact name without '%' or ':' is unchanged.
+ */
 export function effectKey(fact: string, key: string, version: Version): string {
-  return `${fact}:${key}:${version.gen}.${version.seq}`;
+  return `${fact.replaceAll('%', '%25').replaceAll(':', '%3A')}:${key}:${version.gen}.${version.seq}`;
 }
 
 /**

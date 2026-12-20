@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { reset, runInDurableObject } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EffectDelivery, FactDelivery, FactOwner, defineEffect } from '../src';
+import { EffectDelivery, FactDelivery, FactOwner, defineEffect, defineFact, effectKey, type Fact } from '../src';
 import { noteTitle } from './fixtures/fact-objects';
 
 afterEach(async () => {
@@ -40,6 +40,29 @@ describe('two effects of one fact, each forgetting the keys it answers', () => {
       expect(ran).toEqual(['mail n1', 'webhook n1']);
       // The last to answer dropped the key.
       expect(storage.sql.exec('SELECT key FROM fact_version UNION ALL SELECT key FROM fact_cursor').toArray()).toEqual([]);
+    });
+  });
+});
+
+describe('the key an effect hands its receiver', () => {
+  it('keeps the key it always issued for a colon key, and names apart a fact whose name holds the separator', async () => {
+    await inNote(async ({ sql }) => {
+      const keys: string[] = [];
+      const mail = (fact: Fact<string, { title: string }>) => new EffectDelivery(defineEffect(fact, {
+        name: 'mail', run: (_envelope, idempotencyKey) => {
+          keys.push(idempotencyKey);
+          return Promise.resolve({ kind: 'done' });
+        },
+      }), { sql, read, scheduleAlarm: () => Promise.resolve() });
+      const owner = new FactOwner(sql);
+      const shelfNote = defineFact({ name: 'note.title:shelf', shape: noteTitle.shape });
+      owner.touch(noteTitle, 'shelf:n1');
+      owner.touch(shelfNote, 'n1');
+      await mail(noteTitle).deliver();
+      await mail(shelfNote).deliver();
+      // The first is the key every earlier release issued; the second would equal it, and a shared receiver skip it.
+      expect(keys).toEqual(['note.title:shelf:n1:0.1', 'note.title%3Ashelf:n1:0.1']);
+      expect(effectKey('note.title%3Ashelf', 'n1', { gen: 0, seq: 1 })).toBe('note.title%253Ashelf:n1:0.1');
     });
   });
 });

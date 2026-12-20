@@ -4,6 +4,18 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-20
+
+### Changed
+
+- **Breaking change.** `effectKey` now percent-escapes `%` as `%25` and `:` as `%3A` in the fact name while
+  leaving the `key` segment untouched. Previously, joining the raw fact name and key with `:` let two different
+  `(fact, key)` pairs such as `("a:b", "c")` and `("a", "b:c")` produce the same idempotency key, so a receiver
+  handling both facts could mistake one delivery for a duplicate of the other and skip it. Callers keep their
+  existing IDs unless a fact name includes `%` or `:`. When a fact name includes either character, upgrading
+  changes the emitted idempotency keys, so an in-flight retry or a receiver checking stored IDs from an earlier
+  release can run that delivery again.
+
 ## [0.5.2] - 2026-12-20
 
 ### Changed
