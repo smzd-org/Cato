@@ -4,6 +4,12 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-20
+
+### Changed
+
+- This docs-only update routes each README `Note` to one of 16 shelves and adds routing and resharding guidance.
+
 ## [0.5.1] - 2026-12-20
 
 ### Fixed

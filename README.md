@@ -12,7 +12,7 @@ Keep follower Durable Objects, R2 snapshots, and external webhooks in sync direc
 - **Bounded batches.** Each sender starts up to 32 key and follower pairs per ordinary run.
 - **No stale overwrites.** Followers ignore older versions and duplicates.
 
-**Sharding is your responsibility.** Size each receiver for reads, fresh writes and overdue retries together. Cato spreads retry dates and backs off on overload. If alarms stall, many owners can send to the same receiver as soon as they resume. The batch limit applies to each sender separately. Cato cannot cap traffic at a shared receiver or make writes across objects atomic.
+**Sharding is your responsibility.** Leave headroom on each follower for reads, writes, and overdue retries. Each sender limits its own batch. Cato cannot cap traffic at a shared receiver or make cross-object writes atomic.
 
 ## The problem
 
@@ -50,12 +50,26 @@ npm install @smzd/cato
 
 ### 1. Replicate a fact from an Owner DO to a Follower DO
 
-A `Note` object owns its title, and a `Shelf` object keeps a denormalized copy in its own SQLite table. `Env` is your Worker's environment, with `SHELF` bound to `Shelf`:
+`Note` owns its title, `Shelf` keeps a SQLite copy, and `Env` binds `SHELF` to `Shelf`. In `send`, `shelfName(envelope.key)` uses the last hex digit to route each `Note` to exactly one of 16 `shelf/<hex>` shelves under follower `shelf`.
+
+| Listing | Shelf name | Reads |
+| --- | --- | --- |
+| A workspace | `workspace/<id>` | 1 shelf |
+| One busy workspace | `workspace/<id>/<shard>` | Workspace shelves |
+| Global listing (below) | `shelf/<hex>` | All 16 shelves |
+
+More shards add read fan-out. Keep routing stable. Hash custom keys to reduce skew. A popular `Note` can still overload its `Shelf`. Size shards by the traffic of the busiest shelf, and limit new work so retries keep room even while an import runs. When alarms catch up together, let overload errors trigger backoff.
+
+Changing a destination alone skips acknowledged versions. Add a distinct new follower alongside `shelf`, wake idle `Note` objects in batches, and verify stored versions before switching reads.
 
 ```ts
 import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
 import { defineFact, defineFollow, FactDelivery, FactOwner, type ApplyAnswer } from '@smzd/cato';
+
+function shelfName(noteId: string) {
+  return `shelf/${noteId.slice(-1)}`;
+}
 
 const noteTitle = defineFact({
   name: 'note.title',
@@ -70,7 +84,7 @@ export class Note extends DurableObject<Env> {
     sql: this.sql,
     read: () => this.sql.exec<{ title: string }>('SELECT title FROM note WHERE id = 1').one(),
     followers: () => [
-      { name: 'shelf', send: (envelope) => this.env.SHELF.getByName('shelf').apply(envelope) },
+      { name: 'shelf', send: (envelope) => this.env.SHELF.getByName(shelfName(envelope.key)).apply(envelope) },
     ],
     scheduleAlarm: () => this.book(),
   });
