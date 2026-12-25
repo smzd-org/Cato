@@ -1,6 +1,6 @@
 {
   "name": "@smzd/cato",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Cross-object state engine for Cloudflare Durable Objects",
   "keywords": [
     "cloudflare",
@@ -68,10 +68,10 @@
     "workerd": false
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "0.19.1",
+    "@cloudflare/vitest-pool-workers": "npm:@cloudflare/vitest-plugin@1.11.3",
     "@cloudflare/workers-types": "4.20260601.1",
     "@types/node": "24.12.3",
-    "esbuild": "0.28.1",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3",
     "vitest": "4.1.7",
     "zod": "3.25.76"

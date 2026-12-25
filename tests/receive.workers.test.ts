@@ -23,11 +23,12 @@ function counter(storage: DurableObjectStorage) {
 it('replays the first decoded result after eviction and binds intent only within its scope', async () => {
   const stub = env.FACT_NOTE.getByName(crypto.randomUUID());
   const pending = { ...request, key: '43' };
-  await runInDurableObject(stub, (_, { storage }) => {
+  const claimed = await runInDurableObject(stub, (_, { storage }) => {
     const { receiver, increment } = counter(storage);
     expect(receiver.receive(request, increment)).toEqual({ kind: 'fresh', outcome: { count: 1 } });
-    expect(receiver.claim(pending, 30_000).kind).toBe('claimed');
+    return receiver.claim(pending, 30_000);
   });
+  if (claimed.kind !== 'claimed') throw new Error('Expected a claim');
   await evictDurableObject(stub);
   await runInDurableObject(stub, (_, { storage }) => {
     const { receiver, increment } = counter(storage);
@@ -41,6 +42,11 @@ it('replays the first decoded result after eviction and binds intent only within
     expect(receiver.receive(replacement, increment)).toEqual({ kind: 'fresh', outcome: { count: 3 } });
     expect(() => receiver.receive({ ...request, key: '\uD800' }, increment)).toThrow(TypeError);
     expect(receiver.receive(replacement, increment)).toEqual({ kind: 'replay', outcome: { count: 3 } });
+
+    // The claim was taken before the eviction and is ended after it, as a Worker holding it would.
+    expect(receiver.finish(claimed.claim, increment)).toEqual({ kind: 'fresh', outcome: { count: 4 } });
+    receiver.release(claimed.claim);
+    expect(receiver.receive(pending, increment)).toEqual({ kind: 'replay', outcome: { count: 4 } });
   });
 });
 
@@ -65,16 +71,15 @@ it('fences a delayed finisher across takeover and keeps the answer for a full wi
     await storage.sync();
     expect(receiver.receive(request, increment)).toEqual({ kind: 'pending', retryAt: 150 });
     clock.mockReturnValue(150);
-    expect(first.finish(increment)).toEqual({ kind: 'stale' });
     const changed = { ...request, fingerprint: 'double' };
     expect(receiver.claim(changed, 50)).toEqual({ kind: 'conflict' });
     const next = receiver.claim(request, 50);
     if (next.kind !== 'claimed') throw new Error('Expected recovery');
-    expect(first.finish(increment)).toEqual({ kind: 'stale' });
-    expect(() => next.finish(() => { increment(); throw new Error('interrupted'); })).toThrow('interrupted');
+    expect(receiver.finish(first.claim, increment)).toEqual({ kind: 'stale' });
+    expect(() => receiver.finish(next.claim, () => { increment(); throw new Error('interrupted'); })).toThrow('interrupted');
     clock.mockReturnValue(180);
-    expect(next.finish(increment)).toEqual({ kind: 'fresh', outcome: { count: 1 } });
-    expect(next.finish(increment)).toEqual({ kind: 'stale' });
+    expect(receiver.finish(next.claim, increment)).toEqual({ kind: 'fresh', outcome: { count: 1 } });
+    expect(receiver.finish(next.claim, increment)).toEqual({ kind: 'stale' });
     clock.mockReturnValue(180 + options.keepMs - 1);
     expect(receiver.receive(request, increment)).toEqual({ kind: 'replay', outcome: { count: 1 } });
     clock.mockReturnValue(180 + options.keepMs);

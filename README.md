@@ -40,7 +40,7 @@ A plain RPC after a write disappears if the owner is evicted or the receiver is 
 - **Index and directory Durable Objects:** Keep a `Workspace`, `Shelf`, or `User` summary object in sync with many per-entity objects (`Document`, `Agent`, `Room`).
 - **Public or edge-cached R2 snapshots:** Publish Durable Object state to R2 safely with ETag compare-and-set so late writers leave newer snapshots intact.
 - **Reliable external side effects:** Trigger webhooks, emails, or build jobs out of a DO write with randomized backoff and deterministic idempotency keys.
-- **Idempotent webhook and request receivers:** Deduplicate incoming deliveries on DO SQLite with the optional `Receiver` module, committing your write and its replayable answer in one transaction.
+- **Idempotent webhook and request receivers:** Deduplicate incoming deliveries on DO SQLite with the optional `Receiver` module, committing your write and replayable answer in one transaction, or holding a plain-data claim across slow external work and restarts.
 
 ## Quick start
 
@@ -244,6 +244,17 @@ Authorize the sender on every request, including retries. Scope the key to that 
 
 Pass the `Idempotency-Key` header as `key`. Build the `fingerprint` from the inputs that define the operation. Here, that’s just the title. Use a stable encoding so the same request always gives you the same fingerprint.
 
+When the work leaves the object, claim the key first. Charging a card, provisioning a server, or calling a slow API can outlive a single turn of a Durable Object. Because a claim is plain data, a Worker can hold it for minutes while the object sleeps or restarts, then finish it or give it back:
+
+```ts
+// In the receiving object
+claimOrder(key: string, order: Order) { return this.orders.claim({ key, fingerprint: JSON.stringify(order) }, 15 * 60 * 1000); }
+finishOrder(claim: Claim, outcome: Outcome) { return this.orders.finish(claim, () => outcome); }
+releaseOrder(claim: Claim) { this.orders.release(claim); }
+```
+
+`finish` stores the answer every later retry replays (`fresh`). Your claim stays good for `keepMs`, even past its lease, until the key is answered, released, or taken by another delivery. After that, `finish` answers `stale` and skips the write. `release` hands the key back unanswered so the next delivery runs right away. Use it only when the work left nothing behind or can safely run again. If a reply drops on the wire, repeat `finish` or `release` safely. Both leave a stored answer or a newer claim intact.
+
 ## Why Cato
 
 | | Direct DO RPC | Cloudflare Queues | Hand-rolled outbox | **Cato** |
@@ -264,7 +275,7 @@ Pass the `Idempotency-Key` header as `key`. Build the `fingerprint` from the inp
 
 ### Verified by explicit-state model checking
 
-The pure decision engine (`src/core.ts` and `src/command.ts`) and the delivery engines built on it are verified by explicit-state search (`tests/*.model.test.ts`) across every reachable interleaving of writes, evictions, backups, restores, follower rewinds, row deletions, duplicate or reordered RPCs, and release rollbacks in small bounded scenarios, checking convergence from every state. End-to-end storage, alarm, and R2 behavior runs in local `workerd` tests (`tests/*.workers.test.ts`).
+The pure decision engine (`src/core.ts` and `src/command.ts`), the delivery engines built on it and `Receiver` are verified by explicit-state search (`tests/*.model.test.ts`) across every reachable interleaving of writes, evictions, backups, restores, follower rewinds, row deletions, duplicate or reordered RPCs, release rollbacks, and receipts claimed, finished, released and repeated in any order, in small bounded scenarios, checking convergence from every state. End-to-end storage, alarm, and R2 behavior runs in local `workerd` tests (`tests/*.workers.test.ts`).
 
 ### Delivery batches and pure Node subpaths
 
@@ -355,7 +366,10 @@ Cato is intentionally focused on server-side Durable Object state replication:
 - **`Receiver.install(sql)`**: Creates the optional `cato_receipt` table and `cato_receipt_expiry` index independently of `FactOwner`. Expired rows are pruned in small batches on fresh work.
 - **`new Receiver(storage, { scope, keepMs, outcome })`**: Keeps receipts for `keepMs` milliseconds from claim and again from completion. Use a synchronous Standard Schema v1 validator that can read retained answers. Supply non-empty Unicode strings for `scope`, `key`, and `fingerprint`. NUL and lone surrogates are invalid.
 - **`receiver.receive({ key, fingerprint }, write)`**: Commits the synchronous SQLite write and its JSON answer together (`fresh`). A thrown error or failed validation rolls both back. A matching retry returns `replay`. A different fingerprint returns `conflict`. A live lease returns `pending` with `retryAt`.
-- **`receiver.claim({ key, fingerprint }, leaseMs)`**: Claim before an `await` with `leaseMs <= keepMs`. If you get `claimed`, call `finish(write)` to commit the synchronous local write and answer. Otherwise you get `replay`, `conflict`, or `pending`. Once the lease expires, a matching retry can take over. On an expired or replaced claim, `finish` returns `stale` and skips the write.
+- **`receiver.claim({ key, fingerprint }, leaseMs)`**: Claims a key before work across an `await`, with `leaseMs <= keepMs`. Returns `claimed` with a plain-data `claim` (`{ key, token }`), or `replay`, `conflict`, or `pending`. Make the lease outlast the work. Once the lease ends, a matching retry can take the key.
+- **`receiver.finish(claim, write)`**: Commits your synchronous local write and its answer (`fresh`). A claim stays good for `keepMs`, even past its lease, until the key is answered, released, or taken by another delivery. After that, `finish` answers `stale` and skips the write, so you can repeat it safely after a lost reply.
+- **`receiver.release(claim)`**: Gives the key back unanswered so the next delivery runs right away. Call it only when the work left nothing behind or can safely run again. You can repeat it after a lost reply. It leaves a stored answer or a newer claim intact.
+- **`RECEIPT_TABLE`**: Exports the raw SQL that `Receiver.install` runs, for migrations written as statements.
 
 ### Commands and tooling
 

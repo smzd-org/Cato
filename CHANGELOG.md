@@ -4,6 +4,28 @@ Every release of Cato is listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-25
+
+### Changed
+
+- **Breaking change.** Replace `res.finish(write)` with `receiver.finish(res.claim, write)`. `receiver.claim` now
+  answers `{ kind: 'claimed', claim: { key, token } }` (exported as `Claim`) instead of returning a `finish` callback.
+  Previously, that callback lived in the object's memory, so a restart left the key pending until its lease ended.
+  Because a claim is plain data, a Worker can hold it while the object sleeps or restarts, then pass it to
+  `receiver.finish` or `receiver.release` on any instance. Both can be repeated safely after a lost reply. The
+  `cato_receipt` table is unchanged.
+- **Claims stay good past their lease.** `receiver.finish(claim, write)` commits (`fresh`) for up to `keepMs` from the
+  claim, even past its lease, until the key is answered, released, or taken by another delivery. After that, `finish`
+  answers `stale` and skips the write. Previously, calling `finish` after the lease ended returned `stale` and
+  discarded completed work.
+
+### Added
+
+- **`receiver.release(claim)`** gives a claimed key back unanswered so the next delivery runs right away instead of
+  waiting for the lease to end. Call it only when the work left nothing behind or can safely run again. You can repeat
+  it after a lost reply. It leaves a stored answer or a newer claim intact.
+- **`RECEIPT_TABLE`** exports the raw SQL `Receiver.install` runs, for migrations written as statements.
+
 ## [0.6.0] - 2026-12-20
 
 ### Changed
